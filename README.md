@@ -38,7 +38,9 @@ to an `.h5` file.
 * Dispersion runs along **x (fast)**. Each analyser crystal makes its own band at its own
   y (and x offset, since the crystals are not perfectly aligned).
 * In run 156 (Fe foil) there are 3 Kα crystals (doublets near y = 61, 218, 419) and
-  4 Kβ crystals (y = 96, 111, 152, 186). Energy increases with x.
+  4 Kβ crystals (y = 96, 111, 152, 186). Energy increases with x. Not all of them
+  contribute: see [crystals that contribute little or
+  nothing](#footnote-crystals-that-contribute-little-or-nothing).
 * Peak pixels pile up many photons per frame, so photons are **not** counted
   individually. Deposited energy above a noise threshold (1.5 keV) is summed and
   divided by the line energy.
@@ -46,14 +48,19 @@ to an `.h5` file.
   on the physical pixel grid, with large pixels split in two, so the energy axis has
   no kinks.
 
+![The crystal is a strip cut from a cylinder around the source-detector axis](https://github.com/ndevenish/xes/blob/readme_images/images/cylinder.svg?raw=true)
+
 ![Von Hamos layout: source, crystals and detector on one cylinder axis](https://github.com/ndevenish/xes/blob/readme_images/images/setup.svg?raw=true)
 
 ![Higher energy reflects at a smaller angle and lands further along x](https://github.com/ndevenish/xes/blob/readme_images/images/dispersion.svg?raw=true)
 
 ![Each crystal lights its own band of rows; energy runs along x](https://github.com/ndevenish/xes/blob/readme_images/images/detector_rois.svg?raw=true)
 
-The diagrams above come from the "XES von Hamos geometry and energy mapping" note. They
-are redrawn with the run 156 ROIs and calibration from `xes156.toml`.
+Each crystal is straight along the axis, which spreads the energies along x, and curved
+around it, which focuses them back onto the axis. A cut that contains the axis (the side
+views) therefore shows the crystal as a straight line; the curvature appears only in the
+end view. The diagrams are based on the "XES von Hamos geometry and energy mapping" note,
+redrawn with the run 156 ROIs and calibration from `xes156.toml`.
 
 ## Calibration procedure (repeat whenever the crystals move)
 
@@ -250,3 +257,36 @@ sign = 1.0
   signal. They are cancelled by the adjacent background bands.
 * Multi-module (`_c0`, `_c1` …) runs are not yet supported. Only one module is present
   in this beamtime's data.
+
+## Footnote: crystals that contribute little or nothing
+
+Of the seven crystal images in run 156, only four go into the merged spectra (two Kα,
+two Kβ). In the sample runs the merged Kβ spectrum rests mostly on one crystal. Signal
+figures below are background-subtracted photons summed over each ROI, for runs 157–180
+combined.
+
+* **FeKa_y419 (Kα): disabled.** `calibrate` found a Kα1/Kα2 area ratio of 20 (about 2
+  expected): the image is faint and the doublet is not resolved. Its photons are lost.
+  It may be partly off the detector or badly aligned.
+* **FeKb_y96 (Kβ): disabled.** Its FWHM is 13.4 eV against 4.1 eV for the best Kβ
+  crystal, and one of its rows is offset by about 16 px from its neighbours, which
+  suggests a segmented or poorly bent image.
+* **FeKb_y186 (Kβ): the brightest Kβ crystal, but not merged.** Its resolution is 6.7 eV
+  against 3.6 eV, so `calibrate` sets `merge = false`. Its row shifts span −9.7…+14.1 px,
+  and row alignment only partly corrects the shear. In runs 157–180 it collects 229,000
+  photons, against 41,000 for FeKb_y111 and 11,000 for FeKb_y152. **The merged Kβ spectrum
+  therefore uses less than a fifth of the Kβ photons recorded.** If counts matter more
+  than resolution (for example, for the Kβ1,3 position or the Kβ′ intensity), set
+  `merge = true` for it, or use its own `run_<label>_FeKb_y186.csv`.
+* **FeKb_y152 (Kβ): merged, but nearly empty in the sample runs.** It is fine on the foil
+  (FWHM 3.6 eV). In runs 157–180, though, it holds 11,000 photons on a background of
+  4.3 million (main-line S/σ 5.4, against 45.9 for FeKb_y111), so it is too weak to be
+  energy-registered. It adds a little signal and a lot of background variance to the
+  merged Kβ spectrum, so check whether the merge is better without it (`merge = false`).
+  It also needed its own y offset (−33 rows against the common −27). This suggests that
+  moving from the foil to the jet moves its image differently from the others.
+* **FeKa_y61 (Kα): merged, but weak in the sample runs.** It collects 158,000 photons,
+  against 1.08 million for FeKa_y218, so the merged Kα spectrum is about 87% FeKa_y218.
+
+All of these come from one calibration (run 156) and one block of sample runs. Recheck
+them after any realignment of the spectrometer.
