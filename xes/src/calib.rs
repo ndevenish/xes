@@ -73,6 +73,14 @@ fn measured_fwhm(x: &[f64], y: &[f64], i: usize) -> f64 {
 
 /// Fit the calibrant peak(s) of one ROI spectrum (in physical pixel coordinates).
 pub fn fit_roi_peaks(sp: &RoiSpectrum, roi: &Roi) -> Result<PeakFit> {
+    let r = fit_roi_peaks_inner(sp, roi)?;
+    if !r.fit.converged {
+        eprintln!("warning: ROI {}: peak fit did not report convergence", roi.name);
+    }
+    Ok(r)
+}
+
+fn fit_roi_peaks_inner(sp: &RoiSpectrum, roi: &Roi) -> Result<PeakFit> {
     let refs = lines::lines(&roi.element, roi.emission)
         .ok_or_else(|| anyhow!("unknown element {}", roi.element))?;
     let n = sp.signal.len();

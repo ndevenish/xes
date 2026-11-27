@@ -20,8 +20,6 @@ pub struct RoiSpectrum {
     pub error: Vec<f64>,
     /// Energy axis (eV) if calibrated
     pub energy: Option<Vec<f64>>,
-    /// Nominal photon energy used to convert keV → photons
-    pub photon_kev: f64,
 }
 
 /// Sum of `acc.energy` over good pixels in rows `[y0,y1)` at column `x`, and pixel count.
@@ -144,7 +142,6 @@ pub fn extract(acc: &Accumulated, roi: &Roi, cfg: &Config) -> Result<RoiSpectrum
         background: bg,
         error: var.iter().map(|v| v.max(0.0).sqrt()).collect(),
         energy,
-        photon_kev: photon_kev(roi),
     })
 }
 

@@ -244,6 +244,24 @@ fn main() -> Result<()> {
                 let chi = o.fit.as_ref().map_or(String::new(), |f| format!(" (χ²ᵣ={:.1})", f.fit.chi2r));
                 println!("{:<14} {}{}", o.name, o.message, chi);
             }
+            // Widen each calibrated ROI along x to its line's full energy window.
+            let starts = geometry::column_starts(run.nx);
+            for roi in cfg.rois.iter_mut().filter(|r| r.enabled) {
+                let (Some(c), Some((elo, ehi))) = (&roi.calibration, lines::energy_window(&roi.element, roi.emission)) else {
+                    continue;
+                };
+                let pa = c.x_of_energy(elo, cfg.detector.pixel_size_mm);
+                let pb = c.x_of_energy(ehi, cfg.detector.pixel_size_mm);
+                let (plo, phi) = (pa.min(pb), pa.max(pb));
+                let x0 = starts.iter().position(|&s| s as f64 >= plo).unwrap_or(0);
+                let x1 = starts.iter().rposition(|&s| (s as f64) <= phi).map_or(run.nx, |i| i + 1);
+                if x1 > x0 {
+                    roi.x = [x0, x1];
+                    let e0 = c.energy_of_x(starts[x0] as f64, cfg.detector.pixel_size_mm);
+                    let e1 = c.energy_of_x((starts[x1 - 1] + geometry::column_width(x1 - 1) - 1) as f64, cfg.detector.pixel_size_mm);
+                    println!("{:<14} x range {x0}-{x1} covers {:.1}–{:.1} eV", roi.name, e0.min(e1), e0.max(e1));
+                }
+            }
             cfg.save(config)?;
             std::fs::create_dir_all(out)?;
             let png = out.join(format!("calibration_{}.png", run.label));

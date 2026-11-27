@@ -21,10 +21,6 @@ pub fn is_large_row(r: usize) -> bool {
     r == 255 || r == 256
 }
 
-pub fn is_large_col(c: usize) -> bool {
-    column_width(c) == 2
-}
-
 /// Physical start position (in pitches) of each column, for `nx` columns.
 pub fn column_starts(nx: usize) -> Vec<usize> {
     let mut v = Vec::with_capacity(nx);

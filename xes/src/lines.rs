@@ -30,8 +30,6 @@ impl Emission {
 pub struct Line {
     pub label: &'static str,
     pub energy_ev: f64,
-    /// Sharp enough to be used for calibration.
-    pub calibrant: bool,
 }
 
 /// Element K-line table (eV; Bearden 1967 / Deslattes et al. 2003, rounded).
@@ -61,29 +59,24 @@ pub fn lines(element: &str, emission: Emission) -> Option<Vec<Line>> {
     let e = TABLE.iter().find(|e| e.symbol.eq_ignore_ascii_case(element))?;
     Some(match emission {
         Emission::Ka => vec![
-            Line { label: "Kα1", energy_ev: e.ka1, calibrant: true },
-            Line { label: "Kα2", energy_ev: e.ka2, calibrant: true },
+            Line { label: "Kα1", energy_ev: e.ka1 },
+            Line { label: "Kα2", energy_ev: e.ka2 },
         ],
         Emission::Kb => vec![
-            Line { label: "Kβ1,3", energy_ev: e.kb13, calibrant: true },
-            Line { label: "Kβ2,5", energy_ev: e.kb25, calibrant: false },
+            Line { label: "Kβ1,3", energy_ev: e.kb13 },
+            Line { label: "Kβ2,5", energy_ev: e.kb25 },
         ],
     })
 }
 
-/// Identify the element whose Kα or Kβ energy is closest to a measured mean photon
-/// energy (keV), as seen by the detector itself (only good to a few hundred eV).
-pub fn guess_element_emission(mean_kev: f64, candidates: &[&str]) -> Option<(String, Emission)> {
-    let mut best: Option<(f64, String, Emission)> = None;
-    for e in TABLE.iter().filter(|e| candidates.is_empty() || candidates.contains(&e.symbol)) {
-        for (em, en) in [(Emission::Ka, e.ka1), (Emission::Kb, e.kb13)] {
-            let d = (en / 1000.0 - mean_kev).abs();
-            if best.as_ref().is_none_or(|b| d < b.0) {
-                best = Some((d, e.symbol.to_string(), em));
-            }
-        }
-    }
-    best.map(|b| (b.1, b.2))
+/// Energy window (eV) worth recording for an emission: Kα2−30 … Kα1+30, or
+/// Kβ1,3−70 (Kβ′ and below) … Kβ2,5+20 (valence-to-core).
+pub fn energy_window(element: &str, emission: Emission) -> Option<(f64, f64)> {
+    let l = lines(element, emission)?;
+    Some(match emission {
+        Emission::Ka => (l[1].energy_ev - 30.0, l[0].energy_ev + 30.0),
+        Emission::Kb => (l[0].energy_ev - 70.0, l[1].energy_ev + 20.0),
+    })
 }
 
 /// An analyser reflection.
@@ -153,10 +146,5 @@ mod tests {
         let r = parse_reflection("Ge(440)").unwrap();
         let th = bragg(6403.84, r.d_a).unwrap().to_degrees();
         assert!((th - 75.3).abs() < 0.3, "{th}");
-    }
-    #[test]
-    fn guess() {
-        assert_eq!(guess_element_emission(6.4, &[]).unwrap(), ("Fe".into(), Emission::Ka));
-        assert_eq!(guess_element_emission(7.05, &["Fe"]).unwrap(), ("Fe".into(), Emission::Kb));
     }
 }

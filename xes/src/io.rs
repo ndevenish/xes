@@ -46,7 +46,6 @@ pub fn run_label(path: &Path) -> String {
 
 /// An open JUNGFRAU run.
 pub struct Run {
-    pub path: PathBuf,
     pub label: String,
     data: hdf5::Dataset,
     pub n_frames: usize,
@@ -84,7 +83,6 @@ impl Run {
         };
         Ok(Run {
             label: run_label(path),
-            path: path.to_path_buf(),
             data,
             n_frames,
             ny,
