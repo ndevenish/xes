@@ -73,3 +73,37 @@ pub fn apply(cfg: &Config, dy: isize, ny: usize) -> Config {
     }
     out
 }
+
+/// Signal and its 1σ error inside one ROI.
+fn roi_signal(acc: &Accumulated, roi: &Roi) -> Option<(f64, f64)> {
+    let rp = spectrum::row_profiles(acc, roi).ok()?;
+    let s: f64 = rp.signal.iter().flatten().sum();
+    let v: f64 = rp.variance.iter().flatten().sum();
+    Some((s, v.max(0.0).sqrt()))
+}
+
+/// Per-ROI refinement of the y offset within `±window` rows of `dy`. A refined offset
+/// is accepted only if it raises that ROI's signal by more than `n_sigma` standard
+/// errors (otherwise noise would pull weak ROIs around). Returns (name, extra dy).
+pub fn refine_per_roi(acc: &Accumulated, cfg: &mut Config, window: isize, n_sigma: f64) -> Vec<(String, isize, f64)> {
+    let ny = acc.energy.nrows();
+    let mut out = Vec::new();
+    for roi in cfg.rois.iter_mut().filter(|r| r.enabled) {
+        let Some((s0, e0)) = roi_signal(acc, roi) else { continue };
+        let mut best = (0isize, s0);
+        for d in -window..=window {
+            if let Some(r) = shifted(roi, d, ny) {
+                if let Some((s, _)) = roi_signal(acc, &r) {
+                    if s > best.1 {
+                        best = (d, s);
+                    }
+                }
+            }
+        }
+        if best.0 != 0 && best.1 - s0 > n_sigma * e0 {
+            *roi = shifted(roi, best.0, ny).unwrap();
+            out.push((roi.name.clone(), best.0, best.1 / s0.max(1e-9)));
+        }
+    }
+    out
+}

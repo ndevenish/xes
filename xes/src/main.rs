@@ -355,7 +355,12 @@ fn write_outputs(
             r.dy
         }
     };
-    let shifted_cfg = register::apply(cfg, dy, acc.energy.nrows());
+    let mut shifted_cfg = register::apply(cfg, dy, acc.energy.nrows());
+    if fixed_dy.is_none() {
+        for (name, d, gain) in register::refine_per_roi(acc, &mut shifted_cfg, 6, 3.0) {
+            println!("  {name}: refined y offset {:+} rows (signal ×{gain:.2})", dy + d);
+        }
+    }
     let cfg = &shifted_cfg;
     let spectra = enabled_spectra(acc, cfg)?;
     let enabled: Vec<&Roi> = cfg.rois.iter().filter(|r| r.enabled).collect();
