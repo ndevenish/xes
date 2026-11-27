@@ -1,0 +1,305 @@
+//! xes — X-ray emission spectra from a JUNGFRAU behind a von Hamos analyser array.
+
+mod calib;
+mod config;
+mod fit;
+mod geometry;
+mod io;
+mod lines;
+mod plot;
+mod roi;
+mod spectrum;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use config::{Config, Roi};
+use std::path::{Path, PathBuf};
+
+#[derive(Parser)]
+#[command(version, about, long_about = None)]
+struct Cli {
+    /// Directory holding NNNNNNN/ run folders
+    #[arg(long, global = true, default_value = io::DEFAULT_DATA_DIR)]
+    data_dir: PathBuf,
+    /// Only use the first N frames of each run
+    #[arg(long, global = true)]
+    max_frames: Option<usize>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Sum a run into an image (PNG + .npy), with ROIs overlaid if a config is given
+    Sum {
+        run: String,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        #[arg(short, long, default_value = "out")]
+        out: PathBuf,
+        /// Per-pixel noise threshold (keV) [default: from config, else 1.5]
+        #[arg(long)]
+        threshold: Option<f32>,
+    },
+    /// Find analyser-crystal streaks in a calibration run and write a config
+    FindRois {
+        run: String,
+        /// Config file to write
+        #[arg(short, long, default_value = "xes.toml")]
+        output: PathBuf,
+        /// Emitting element (sample/foil)
+        #[arg(long, default_value = "Fe")]
+        element: String,
+        /// Nominal sample → analyser distance (mm)
+        #[arg(long, default_value_t = 500.0)]
+        distance: f64,
+        /// Minimum streak length (pixels) along x
+        #[arg(long, default_value_t = 40)]
+        min_run: usize,
+        /// Detection significance (σ of x-smoothed background)
+        #[arg(long, default_value_t = 4.0)]
+        n_sigma: f64,
+        /// Directory for diagnostic images
+        #[arg(long, default_value = "out")]
+        out: PathBuf,
+    },
+    /// Fit the reference lines in each ROI of a calibration run and store the energy calibration
+    Calibrate {
+        run: String,
+        #[arg(short, long, default_value = "xes.toml")]
+        config: PathBuf,
+        /// Force the analyser reflection for Kα ROIs, e.g. "Ge(440)"
+        #[arg(long)]
+        ka_reflection: Option<String>,
+        /// Force the analyser reflection for Kβ ROIs, e.g. "Ge(620)"
+        #[arg(long)]
+        kb_reflection: Option<String>,
+        #[arg(long, default_value = "out")]
+        out: PathBuf,
+    },
+    /// Produce calibrated spectra for one or more runs (e.g. `156 160-165`)
+    Process {
+        #[arg(required = true)]
+        runs: Vec<String>,
+        #[arg(short, long, default_value = "xes.toml")]
+        config: PathBuf,
+        #[arg(short, long, default_value = "out")]
+        out: PathBuf,
+        /// Sum all given runs into a single spectrum set instead of one per run
+        #[arg(long)]
+        combine: bool,
+    },
+}
+
+/// Expand "160-165" style ranges; pass other strings (paths, numbers) through.
+fn expand_runs(specs: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for s in specs {
+        if let Some((a, b)) = s.split_once('-') {
+            if let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) {
+                if b < a {
+                    bail!("bad range {s}");
+                }
+                out.extend((a..=b).map(|r| r.to_string()));
+                continue;
+            }
+        }
+        out.push(s.clone());
+    }
+    Ok(out)
+}
+
+fn accumulate_run(spec: &str, cli: &Cli, threshold: f32) -> Result<(io::Run, io::Accumulated)> {
+    let path = io::resolve_run(spec, &cli.data_dir)?;
+    let run = io::Run::open(&path)?;
+    eprintln!("{}: {} frames of {}×{} from {}", run.label, run.n_frames, run.ny, run.nx, path.display());
+    let acc = io::accumulate(&run, threshold, cli.max_frames)?;
+    Ok((run, acc))
+}
+
+fn write_npy(path: &Path, acc: &io::Accumulated) -> Result<()> {
+    ndarray_npy::write_npy(path, &acc.energy).with_context(|| format!("writing {}", path.display()))
+}
+
+fn write_roi_csv(path: &Path, sp: &spectrum::RoiSpectrum) -> Result<()> {
+    let mut w = csv::Writer::from_path(path)?;
+    w.write_record(["x_physical", "energy_ev", "wavelength_a", "signal_photons", "error", "background_photons"])?;
+    for i in 0..sp.x.len() {
+        let e = sp.energy.as_ref().map(|e| e[i]);
+        w.write_record([
+            format!("{}", sp.x[i]),
+            e.map_or(String::new(), |e| format!("{e:.4}")),
+            e.map_or(String::new(), |e| format!("{:.6}", lines::wavelength_a(e))),
+            format!("{:.4}", sp.signal[i]),
+            format!("{:.4}", sp.error[i]),
+            format!("{:.4}", sp.background[i]),
+        ])?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+fn write_merged_csv(path: &Path, m: &spectrum::EnergySpectrum) -> Result<()> {
+    let mut w = csv::Writer::from_path(path)?;
+    w.write_record(["energy_ev", "wavelength_a", "signal_photons", "error", "n_rois"])?;
+    for i in 0..m.energy.len() {
+        w.write_record([
+            format!("{:.4}", m.energy[i]),
+            format!("{:.6}", lines::wavelength_a(m.energy[i])),
+            format!("{:.4}", m.signal[i]),
+            format!("{:.4}", m.error[i]),
+            m.n_contrib[i].to_string(),
+        ])?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+fn enabled_spectra(acc: &io::Accumulated, cfg: &Config) -> Result<Vec<spectrum::RoiSpectrum>> {
+    cfg.rois.iter().filter(|r| r.enabled).map(|r| spectrum::extract(acc, r, cfg)).collect()
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match &cli.cmd {
+        Cmd::Sum { run, config, out, threshold } => {
+            let cfg = config.as_deref().map(Config::load).transpose()?;
+            let thr = threshold.or(cfg.as_ref().map(|c| c.detector.threshold_kev)).unwrap_or(1.5);
+            let (run, acc) = accumulate_run(run, &cli, thr)?;
+            std::fs::create_dir_all(out)?;
+            let npy = out.join(format!("sum_{}.npy", run.label));
+            write_npy(&npy, &acc)?;
+            let png = out.join(format!("sum_{}.png", run.label));
+            let rois: &[Roi] = cfg.as_ref().map_or(&[], |c| &c.rois);
+            plot::detector_image(&acc, rois, &format!("run {} — Σ energy > {thr} keV ({} frames)", run.label, acc.n_frames), &png)?;
+            println!("wrote {} and {}", npy.display(), png.display());
+        }
+        Cmd::FindRois { run, output, element, distance, min_run, n_sigma, out } => {
+            if lines::lines(element, lines::Emission::Ka).is_none() {
+                bail!("unknown element {element}; known: {:?}", lines::known_elements());
+            }
+            let mut cfg = Config {
+                detector: Default::default(),
+                geometry: config::Geometry { distance_mm: *distance, ..Default::default() },
+                merge_step_ev: 0.25,
+                rois: vec![],
+            };
+            let (run, acc) = accumulate_run(run, &cli, cfg.detector.threshold_kev)?;
+            let params = roi::FindParams { min_run: *min_run, n_sigma: *n_sigma, ..Default::default() };
+            let bands = roi::find_bands(&acc, &params);
+            let found = roi::bands_to_rois(&acc, &bands, element, &params);
+            println!("{:<14} {:>10} {:>10} {:>12} {:>9}  background", "name", "y", "x", "mean E(keV)", "emission");
+            for (r, e) in &found {
+                println!(
+                    "{:<14} {:>10} {:>10} {:>12} {:>9}  {:?}",
+                    r.name,
+                    format!("{}-{}", r.y[0], r.y[1]),
+                    format!("{}-{}", r.x[0], r.x[1]),
+                    e.map_or("-".into(), |e| format!("{e:.3}")),
+                    r.emission.name(),
+                    r.background
+                );
+            }
+            cfg.rois = found.into_iter().map(|(r, _)| r).collect();
+            cfg.save(output)?;
+            std::fs::create_dir_all(out)?;
+            let png = out.join(format!("rois_{}.png", run.label));
+            plot::detector_image(&acc, &cfg.rois, &format!("run {} — detected ROIs", run.label), &png)?;
+            println!("wrote {} ({} ROIs) and {}", output.display(), cfg.rois.len(), png.display());
+        }
+        Cmd::Calibrate { run, config, ka_reflection, kb_reflection, out } => {
+            let mut cfg = Config::load(config)?;
+            let parse = |s: &Option<String>| -> Result<Option<lines::Reflection>> {
+                s.as_deref()
+                    .map(|s| lines::parse_reflection(s).with_context(|| format!("bad reflection '{s}' (use e.g. Ge(440))")))
+                    .transpose()
+            };
+            let opts = calib::CalibOptions { ka_reflection: parse(ka_reflection)?, kb_reflection: parse(kb_reflection)? };
+            let (run, acc) = accumulate_run(run, &cli, cfg.detector.threshold_kev)?;
+            let spectra = enabled_spectra(&acc, &cfg)?;
+            let outcomes = calib::calibrate(&mut cfg, &spectra, &opts);
+            for o in &outcomes {
+                let chi = o.fit.as_ref().map_or(String::new(), |f| format!(" (χ²ᵣ={:.1})", f.fit.chi2r));
+                println!("{:<14} {}{}", o.name, o.message, chi);
+            }
+            cfg.save(config)?;
+            std::fs::create_dir_all(out)?;
+            let png = out.join(format!("calibration_{}.png", run.label));
+            plot::calibration_diagnostics(&spectra, &outcomes, &png)?;
+            // Also show the now-calibrated spectra of the calibration run.
+            let spectra = enabled_spectra(&acc, &cfg)?;
+            let enabled: Vec<&Roi> = cfg.rois.iter().filter(|r| r.enabled).collect();
+            let pairs: Vec<(&Roi, &spectrum::RoiSpectrum)> = enabled.iter().cloned().zip(spectra.iter()).collect();
+            let merged = spectrum::merge(&pairs, cfg.merge_step_ev);
+            let png2 = out.join(format!("calibration_{}_spectra.png", run.label));
+            plot::spectra_plot(&merged, &pairs, &format!("Calibration run {}", run.label), &png2, &cfg)?;
+            println!("updated {}; diagnostics in {} and {}", config.display(), png.display(), png2.display());
+        }
+        Cmd::Process { runs, config, out, combine } => {
+            let cfg = Config::load(config)?;
+            if cfg.rois.iter().filter(|r| r.enabled).any(|r| r.calibration.is_none()) {
+                eprintln!("warning: some ROIs are uncalibrated; they will be written per-pixel only");
+            }
+            let runs = expand_runs(runs)?;
+            std::fs::create_dir_all(out)?;
+            let mut total: Option<io::Accumulated> = None;
+            let mut labels = Vec::new();
+            for spec in &runs {
+                let (run, acc) = match accumulate_run(spec, &cli, cfg.detector.threshold_kev) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        eprintln!("skipping {spec}: {e:#}");
+                        continue;
+                    }
+                };
+                labels.push(run.label.clone());
+                if *combine {
+                    match &mut total {
+                        None => total = Some(acc),
+                        Some(t) => {
+                            t.energy += &acc.energy;
+                            t.hits += &acc.hits;
+                            ndarray::Zip::from(&mut t.mask).and(&acc.mask).for_each(|a, &b| *a &= b);
+                            t.n_frames += acc.n_frames;
+                            t.frame_total.extend(acc.frame_total);
+                        }
+                    }
+                } else {
+                    write_outputs(&acc, &cfg, out, &run.label)?;
+                }
+            }
+            if let Some(t) = total {
+                let label = match labels.as_slice() {
+                    [a] => a.clone(),
+                    [a, .., b] => format!("{a}-{b}_{}runs", labels.len()),
+                    [] => unreachable!(),
+                };
+                write_outputs(&t, &cfg, out, &label)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_outputs(acc: &io::Accumulated, cfg: &Config, out: &Path, label: &str) -> Result<()> {
+    let spectra = enabled_spectra(acc, cfg)?;
+    let enabled: Vec<&Roi> = cfg.rois.iter().filter(|r| r.enabled).collect();
+    for sp in &spectra {
+        write_roi_csv(&out.join(format!("run_{label}_{}.csv", sp.name)), sp)?;
+    }
+    let pairs: Vec<(&Roi, &spectrum::RoiSpectrum)> = enabled.iter().cloned().zip(spectra.iter()).collect();
+    let merged = spectrum::merge(&pairs, cfg.merge_step_ev);
+    for m in &merged {
+        let tag = format!("{}{}", m.element, match m.emission {
+            lines::Emission::Ka => "Ka",
+            lines::Emission::Kb => "Kb",
+        });
+        write_merged_csv(&out.join(format!("run_{label}_{tag}.csv")), m)?;
+    }
+    let png = out.join(format!("run_{label}.png"));
+    if !merged.is_empty() {
+        plot::spectra_plot(&merged, &pairs, &format!("run {label} ({} frames)", acc.n_frames), &png, cfg)?;
+    }
+    println!("run {label}: {} ROI spectra, {} merged → {}", spectra.len(), merged.len(), png.display());
+    Ok(())
+}

@@ -1,0 +1,6 @@
+# Link against the HDF5 (2.x) shipped with the beamtime DIALS install and embed its path.
+[env]
+HDF5_DIR = "/pal/data/dls/ue_261126_SFX/software/dials/latest/conda_base"
+
+[build]
+rustflags = ["-C", "link-args=-Wl,-rpath,/pal/data/dls/ue_261126_SFX/software/dials/latest/conda_base/lib"]
