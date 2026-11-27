@@ -199,7 +199,7 @@ pub fn spectra_plot(
                 c,
             ))
             .map_err(err)?
-            .label(format!("{} (scaled)", r.name))
+            .label(format!("{} (scaled{})", r.name, if r.merge { "" } else { ", not merged" }))
             .legend(move |(x, y)| PathElement::new([(x, y), (x + 20, y)], c));
         }
         ch.draw_series(LineSeries::new(m.energy.iter().cloned().zip(m.signal.iter().cloned()), BLACK.stroke_width(2)))

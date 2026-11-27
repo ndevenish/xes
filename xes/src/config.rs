@@ -68,6 +68,17 @@ pub struct Roi {
     /// Set to false to keep the ROI in the file but skip it.
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Per-row x shifts (pixels) aligning the rows of a tilted/segmented crystal image,
+    /// determined by `calibrate` (one value per row of `y`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_shifts: Option<Vec<f64>>,
+    /// Include in the merged (summed) spectrum for its line. `calibrate` clears this
+    /// for crystals with markedly worse resolution than the best one.
+    #[serde(default = "yes")]
+    pub merge: bool,
+    /// Measured resolution (FWHM of the main line, eV) from calibration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fwhm_ev: Option<f64>,
     /// Why the ROI was disabled / any remark from calibration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,

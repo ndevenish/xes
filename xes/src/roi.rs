@@ -350,6 +350,9 @@ pub fn bands_to_rois(
                 background: background_bands(b.y, ny, &occupied, p),
                 enabled: true,
                 note: None,
+                row_shifts: None,
+                merge: true,
+                fwhm_ev: None,
                 calibration: None,
             };
             (roi, e)

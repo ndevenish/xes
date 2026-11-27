@@ -216,7 +216,14 @@ pub struct RoiCalibOutcome {
     pub message: String,
     /// ROI judged unusable (disabled in the config)
     pub rejected: bool,
+    /// Measured FWHM of the main line (eV)
+    pub fwhm_ev: Option<f64>,
+    /// Reason, if the ROI should be kept out of merged spectra
+    pub exclude_from_merge: Option<String>,
 }
+
+/// Crystals with FWHM above this multiple of the best are not merged.
+const MERGE_FWHM_RATIO: f64 = 1.5;
 
 pub struct CalibOptions {
     pub ka_reflection: Option<Reflection>,
@@ -242,7 +249,15 @@ pub fn calibrate(cfg: &mut Config, spectra: &[RoiSpectrum], opts: &CalibOptions)
         .zip(spectra)
         .map(|(&i, sp)| {
             let roi = &cfg.rois[i];
-            let mut oc = RoiCalibOutcome { name: roi.name.clone(), fit: None, calibration: None, message: String::new(), rejected: false };
+            let mut oc = RoiCalibOutcome {
+                name: roi.name.clone(),
+                fit: None,
+                calibration: None,
+                message: String::new(),
+                rejected: false,
+                fwhm_ev: None,
+                exclude_from_merge: None,
+            };
             match fit_roi_peaks(sp, roi) {
                 Ok(pf) => {
                     if roi.emission == Emission::Ka {
@@ -352,9 +367,14 @@ pub fn calibrate(cfg: &mut Config, spectra: &[RoiSpectrum], opts: &CalibOptions)
             .collect();
         let best = fw.iter().map(|f| f.1).fold(f64::INFINITY, f64::min);
         for (k, f) in fw {
+            outcomes[k].fwhm_ev = Some(f);
             if f > 2.0 * best {
                 outcomes[k].message = format!("poor resolution: FWHM {f:.1} eV vs best {best:.1} eV");
                 outcomes[k].rejected = true;
+            } else if f > MERGE_FWHM_RATIO * best {
+                outcomes[k].exclude_from_merge = Some(format!(
+                    "resolution {f:.1} eV vs best {best:.1} eV: excluded from merged spectrum"
+                ));
             }
         }
     }
@@ -372,7 +392,12 @@ pub fn calibrate(cfg: &mut Config, spectra: &[RoiSpectrum], opts: &CalibOptions)
             }
         } else {
             roi.calibration = oc.calibration.clone();
-            roi.note = None;
+            roi.fwhm_ev = oc.fwhm_ev.map(|f| (f * 100.0).round() / 100.0);
+            roi.merge = oc.exclude_from_merge.is_none();
+            roi.note = oc.exclude_from_merge.clone();
+            if let Some(m) = &oc.exclude_from_merge {
+                oc.message = format!("{} [{m}]", oc.message);
+            }
         }
     }
     outcomes

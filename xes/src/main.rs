@@ -77,6 +77,9 @@ enum Cmd {
         /// Keep ROIs that fail quality checks enabled (uncalibrated)
         #[arg(long)]
         keep_all: bool,
+        /// Do not determine per-row alignment shifts (sum rows as they are)
+        #[arg(long)]
+        no_align: bool,
         #[arg(long, default_value = "out")]
         out: PathBuf,
     },
@@ -214,7 +217,7 @@ fn main() -> Result<()> {
             plot::detector_image(&acc, &cfg.rois, &format!("run {} — detected ROIs", run.label), &png)?;
             println!("wrote {} ({} ROIs) and {}", output.display(), cfg.rois.len(), png.display());
         }
-        Cmd::Calibrate { run, config, ka_reflection, kb_reflection, keep_all, out } => {
+        Cmd::Calibrate { run, config, ka_reflection, kb_reflection, keep_all, no_align, out } => {
             let mut cfg = Config::load(config)?;
             let parse = |s: &Option<String>| -> Result<Option<lines::Reflection>> {
                 s.as_deref()
@@ -223,6 +226,18 @@ fn main() -> Result<()> {
             };
             let opts = calib::CalibOptions { ka_reflection: parse(ka_reflection)?, kb_reflection: parse(kb_reflection)?, keep_all: *keep_all };
             let (run, acc) = accumulate_run(run, &cli, cfg.detector.threshold_kev)?;
+            for roi in cfg.rois.iter_mut().filter(|r| r.enabled) {
+                roi.row_shifts = if *no_align {
+                    None
+                } else {
+                    let rp = spectrum::row_profiles(&acc, roi)?;
+                    let s = spectrum::align_rows(&rp, 30, 0.05);
+                    let rounded: Vec<f64> = s.iter().map(|v| (v * 100.0).round() / 100.0).collect();
+                    let (lo, hi) = rounded.iter().fold((f64::MAX, f64::MIN), |a, &v| (a.0.min(v), a.1.max(v)));
+                    println!("{:<14} row alignment: shifts {lo:+.2} … {hi:+.2} px", roi.name);
+                    Some(rounded)
+                };
+            }
             let spectra = enabled_spectra(&acc, &cfg)?;
             let outcomes = calib::calibrate(&mut cfg, &spectra, &opts);
             for o in &outcomes {
