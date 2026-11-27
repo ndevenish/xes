@@ -81,6 +81,9 @@ enum Cmd {
         /// Do not determine per-row alignment shifts (sum rows as they are)
         #[arg(long)]
         no_align: bool,
+        /// Fit symmetric pseudo-Voigt lines (default: split/asymmetric profiles)
+        #[arg(long)]
+        symmetric_peaks: bool,
         #[arg(long, default_value = "out")]
         out: PathBuf,
     },
@@ -225,14 +228,14 @@ fn main() -> Result<()> {
             plot::detector_image(&acc, &cfg.rois, &format!("run {} — detected ROIs", run.label), &png)?;
             println!("wrote {} ({} ROIs) and {}", output.display(), cfg.rois.len(), png.display());
         }
-        Cmd::Calibrate { run, config, ka_reflection, kb_reflection, keep_all, no_align, out } => {
+        Cmd::Calibrate { run, config, ka_reflection, kb_reflection, keep_all, no_align, symmetric_peaks, out } => {
             let mut cfg = Config::load(config)?;
             let parse = |s: &Option<String>| -> Result<Option<lines::Reflection>> {
                 s.as_deref()
                     .map(|s| lines::parse_reflection(s).with_context(|| format!("bad reflection '{s}' (use e.g. Ge(440))")))
                     .transpose()
             };
-            let opts = calib::CalibOptions { ka_reflection: parse(ka_reflection)?, kb_reflection: parse(kb_reflection)?, keep_all: *keep_all };
+            let opts = calib::CalibOptions { ka_reflection: parse(ka_reflection)?, kb_reflection: parse(kb_reflection)?, keep_all: *keep_all, symmetric: *symmetric_peaks };
             let (run, acc) = accumulate_run(run, &cli, cfg.detector.threshold_kev)?;
             for roi in cfg.rois.iter_mut().filter(|r| r.enabled) {
                 roi.row_shifts = if *no_align {

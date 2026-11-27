@@ -72,15 +72,18 @@ fn measured_fwhm(x: &[f64], y: &[f64], i: usize) -> f64 {
 }
 
 /// Fit the calibrant peak(s) of one ROI spectrum (in physical pixel coordinates).
-pub fn fit_roi_peaks(sp: &RoiSpectrum, roi: &Roi) -> Result<PeakFit> {
-    let r = fit_roi_peaks_inner(sp, roi)?;
+/// With `split`, asymmetric (split pseudo-Voigt) profiles are used. Reference
+/// energies are assigned to the *maxima* of the fitted profile, which is where
+/// tabulated (Bearden-type) peak energies are defined.
+pub fn fit_roi_peaks(sp: &RoiSpectrum, roi: &Roi, split: bool) -> Result<PeakFit> {
+    let r = fit_roi_peaks_inner(sp, roi, split)?;
     if !r.fit.converged {
         eprintln!("warning: ROI {}: peak fit did not report convergence", roi.name);
     }
     Ok(r)
 }
 
-fn fit_roi_peaks_inner(sp: &RoiSpectrum, roi: &Roi) -> Result<PeakFit> {
+fn fit_roi_peaks_inner(sp: &RoiSpectrum, roi: &Roi, split: bool) -> Result<PeakFit> {
     let refs = lines::lines(&roi.element, roi.emission)
         .ok_or_else(|| anyhow!("unknown element {}", roi.element))?;
     let n = sp.signal.len();
@@ -100,15 +103,16 @@ fn fit_roi_peaks_inner(sp: &RoiSpectrum, roi: &Roi) -> Result<PeakFit> {
             let x = &sp.x[lo..hi];
             let init: Vec<Peak> = [a, b]
                 .iter()
-                .map(|&i| Peak { amp: sp.signal[i], center: sp.x[i], fwhm: (sep as f64 / 2.5).max(3.0) })
+                .map(|&i| Peak::new(sp.signal[i], sp.x[i], (sep as f64 / 2.5).max(3.0)))
                 .collect();
-            let f = fit::fit_peaks(x, &sp.signal[lo..hi], &sp.error[lo..hi], &init);
+            let f = fit::fit_peaks(x, &sp.signal[lo..hi], &sp.error[lo..hi], &init, split);
             // Kα1 is the stronger component (≈2:1); use integrated area amp·fwhm.
             let area = |p: &Peak| p.amp * p.fwhm;
             let (i1, i2) = if area(&f.peaks[0]) >= area(&f.peaks[1]) { (0, 1) } else { (1, 0) };
+            let half = 0.3 * sep as f64;
             let assigned = vec![
-                (refs[0].label.to_string(), refs[0].energy_ev, f.peaks[i1].center),
-                (refs[1].label.to_string(), refs[1].energy_ev, f.peaks[i2].center),
+                (refs[0].label.to_string(), refs[0].energy_ev, fit::model_max_near(&f, f.peaks[i1].center, half)),
+                (refs[1].label.to_string(), refs[1].energy_ev, fit::model_max_near(&f, f.peaks[i2].center, half)),
             ];
             let main = if sp.signal[a] >= sp.signal[b] { a } else { b };
             let measured_fwhm = measured_fwhm(&sp.x, &sp.signal, main);
@@ -122,12 +126,22 @@ fn fit_roi_peaks_inner(sp: &RoiSpectrum, roi: &Roi) -> Result<PeakFit> {
             let half = (fw * 0.8).clamp(8.0, 40.0) as usize;
             let lo = c.saturating_sub(half);
             let hi = (c + half + 1).min(n);
-            let init = [Peak { amp: sp.signal[c], center: sp.x[c], fwhm: 8.0 }];
-            let f = fit::fit_peaks(&sp.x[lo..hi], &sp.signal[lo..hi], &sp.error[lo..hi], &init);
-            let assigned = vec![(refs[0].label.to_string(), refs[0].energy_ev, f.peaks[0].center)];
+            let init = [Peak::new(sp.signal[c], sp.x[c], 8.0)];
+            let f = fit::fit_peaks(&sp.x[lo..hi], &sp.signal[lo..hi], &sp.error[lo..hi], &init, split);
+            let xm = fit::model_max_near(&f, f.peaks[0].center, 0.5 * f.peaks[0].fwhm.max(2.0));
+            let assigned = vec![(refs[0].label.to_string(), refs[0].energy_ev, xm)];
             Ok(PeakFit { fit: f, measured_fwhm: fw, window: (lo, hi), assigned })
         }
     }
+}
+
+/// ", asym +0.21/+0.18" for split fits (empty for symmetric ones).
+fn asym_note(pf: &PeakFit) -> String {
+    if pf.fit.peaks.iter().all(|p| p.asym == 0.0) {
+        return String::new();
+    }
+    let a: Vec<String> = pf.fit.peaks.iter().map(|p| format!("{:+.2}", p.asym)).collect();
+    format!(", asym {}", a.join("/"))
 }
 
 fn cot(t: f64) -> f64 {
@@ -238,6 +252,8 @@ pub struct CalibOptions {
     pub kb_reflection: Option<Reflection>,
     /// Do not disable ROIs that fail quality checks
     pub keep_all: bool,
+    /// Fit symmetric pseudo-Voigts instead of split (asymmetric) ones
+    pub symmetric: bool,
 }
 
 fn median(mut v: Vec<f64>) -> Option<f64> {
@@ -266,7 +282,7 @@ pub fn calibrate(cfg: &mut Config, spectra: &[RoiSpectrum], opts: &CalibOptions)
                 fwhm_ev: None,
                 exclude_from_merge: None,
             };
-            match fit_roi_peaks(sp, roi) {
+            match fit_roi_peaks(sp, roi, !opts.symmetric) {
                 Ok(pf) => {
                     if roi.emission == Emission::Ka {
                         if let Err(e) = doublet_ok(&pf) {
@@ -316,8 +332,8 @@ pub fn calibrate(cfg: &mut Config, spectra: &[RoiSpectrum], opts: &CalibOptions)
                 signs.push(c.sign);
                 let disp = c.dispersion_ev_per_px(c.x_ref, px);
                 outcomes[k].message = format!(
-                    "{}: R={:.1} mm (sample→crystal {:.1} mm), Kα1 x={:.2}, Kα2 x={:.2}, {:.3} eV/px, Kα1 FWHM {:.1} eV",
-                    c.reflection, c.radius_mm, d, pf.assigned[0].2, pf.assigned[1].2, disp, pf.measured_fwhm * disp
+                    "{}: R={:.1} mm (sample→crystal {:.1} mm), Kα1 x={:.2}, Kα2 x={:.2}, {:.3} eV/px, Kα1 FWHM {:.1} eV{}",
+                    c.reflection, c.radius_mm, d, pf.assigned[0].2, pf.assigned[1].2, disp, pf.measured_fwhm * disp, asym_note(pf)
                 );
                 outcomes[k].calibration = Some(c);
             }
@@ -352,8 +368,8 @@ pub fn calibrate(cfg: &mut Config, spectra: &[RoiSpectrum], opts: &CalibOptions)
             Ok(c) => {
                 let disp = c.dispersion_ev_per_px(c.x_ref, px);
                 outcomes[k].message = format!(
-                    "{}: R={:.1} mm, {} x={:.2}, {:.3} eV/px, FWHM {:.1} eV",
-                    c.reflection, c.radius_mm, pf.assigned[0].0, pf.assigned[0].2, disp, pf.measured_fwhm * disp
+                    "{}: R={:.1} mm, {} x={:.2}, {:.3} eV/px, FWHM {:.1} eV{}",
+                    c.reflection, c.radius_mm, pf.assigned[0].0, pf.assigned[0].2, disp, pf.measured_fwhm * disp, asym_note(pf)
                 );
                 outcomes[k].calibration = Some(c);
             }
