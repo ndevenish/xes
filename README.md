@@ -159,8 +159,9 @@ sign = 1.0
   vs Si(531) changes the Kβ eV/pixel by about 35%, but not the Kβ1,3 position. If the
   real analysers are known, pass `--kb-reflection`. The Kβ2,5 / valence-to-core region
   falls off the detector for the current alignment.
-* A single y offset is applied to all crystals; per-crystal offsets differ by about
-  ±2 rows. ROIs are tall enough for that, but a per-ROI refinement could be added.
+* After the common y offset, each crystal's offset is refined within ±6 rows. The
+  refinement is accepted only if that crystal's signal rises by more than 3σ: for run
+  157, FeKb_y111 needs −33 rows against a common −28, and gains 44× in signal.
 * The broad vertical (out-of-focus) components of the Kα crystals are not used as
   signal. They are cancelled by the adjacent background bands.
 * Multi-module (`_c0`, `_c1` …) runs are not yet supported. Only one module is present
