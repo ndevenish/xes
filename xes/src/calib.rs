@@ -17,6 +17,8 @@ use anyhow::{anyhow, bail, Result};
 #[derive(Debug, Clone)]
 pub struct PeakFit {
     pub fit: FitResult,
+    /// FWHM of the main peak measured directly from the (smoothed) data, pixels
+    pub measured_fwhm: f64,
     /// Fitted window
     pub window: (usize, usize),
     /// x position for each reference line used (label, energy, x)
@@ -45,6 +47,28 @@ fn prominent_peaks(y: &[f64], n: usize, min_distance: usize) -> Vec<usize> {
         b.prominence.unwrap_or(0.0).total_cmp(&a.prominence.unwrap_or(0.0))
     });
     peaks.iter().take(n).map(|p| p.middle_position()).collect()
+}
+
+/// FWHM (in x units) of the peak nearest index `i`, from half-maximum crossings of the
+/// lightly smoothed signal, with linear interpolation.
+fn measured_fwhm(x: &[f64], y: &[f64], i: usize) -> f64 {
+    let ys = smooth(y, 1);
+    let half = ys[i] / 2.0;
+    let mut l = i;
+    while l > 0 && ys[l] > half {
+        l -= 1;
+    }
+    let mut r = i;
+    while r + 1 < ys.len() && ys[r] > half {
+        r += 1;
+    }
+    let interp = |a: usize, b: usize| {
+        let (ya, yb) = (ys[a], ys[b]);
+        if (yb - ya).abs() < 1e-12 { x[a] } else { x[a] + (half - ya) / (yb - ya) * (x[b] - x[a]) }
+    };
+    let xl = if l < i { interp(l, l + 1) } else { x[l] };
+    let xr = if r > i { interp(r - 1, r) } else { x[r] };
+    xr - xl
 }
 
 /// Fit the calibrant peak(s) of one ROI spectrum (in physical pixel coordinates).
@@ -78,19 +102,22 @@ pub fn fit_roi_peaks(sp: &RoiSpectrum, roi: &Roi) -> Result<PeakFit> {
                 (refs[0].label.to_string(), refs[0].energy_ev, f.peaks[i1].center),
                 (refs[1].label.to_string(), refs[1].energy_ev, f.peaks[i2].center),
             ];
-            Ok(PeakFit { fit: f, window: (lo, hi), assigned })
+            let main = if sp.signal[a] >= sp.signal[b] { a } else { b };
+            let measured_fwhm = measured_fwhm(&sp.x, &sp.signal, main);
+            Ok(PeakFit { fit: f, measured_fwhm, window: (lo, hi), assigned })
         }
         Emission::Kb => {
             let pk = prominent_peaks(&sp.signal, 1, 8);
             let c = *pk.first().ok_or_else(|| anyhow!("ROI {}: no Kβ peak", roi.name))?;
             // Fit the core of the Kβ1,3 line only (Kβ' shoulder sits on the low side).
-            let half = 12;
+            let fw = measured_fwhm(&sp.x, &sp.signal, c);
+            let half = (fw * 0.8).clamp(8.0, 40.0) as usize;
             let lo = c.saturating_sub(half);
             let hi = (c + half + 1).min(n);
             let init = [Peak { amp: sp.signal[c], center: sp.x[c], fwhm: 8.0 }];
             let f = fit::fit_peaks(&sp.x[lo..hi], &sp.signal[lo..hi], &sp.error[lo..hi], &init);
             let assigned = vec![(refs[0].label.to_string(), refs[0].energy_ev, f.peaks[0].center)];
-            Ok(PeakFit { fit: f, window: (lo, hi), assigned })
+            Ok(PeakFit { fit: f, measured_fwhm: fw, window: (lo, hi), assigned })
         }
     }
 }
@@ -110,42 +137,44 @@ fn candidates(e_ev: f64) -> Vec<(Reflection, f64)> {
         .collect()
 }
 
-/// Calibrate from a doublet: returns calibration and implied sample→crystal distance.
-fn calibrate_doublet(
-    pf: &PeakFit,
-    reflection: Option<&Reflection>,
-    nominal_distance: f64,
-    pixel_mm: f64,
-) -> Result<(Calibration, f64)> {
+/// Calibrate a doublet with a given reflection; returns calibration and implied
+/// sample→crystal distance R / sin θ.
+fn calibrate_doublet(pf: &PeakFit, r: &Reflection, pixel_mm: f64) -> Option<(Calibration, f64)> {
     let (_, e1, x1) = pf.assigned[0].clone();
     let (_, e2, x2) = pf.assigned[1].clone();
     let sign = if (x1 - x2) * (e1 - e2) > 0.0 { 1.0 } else { -1.0 };
-    let solve = |r: &Reflection| -> Option<(Calibration, f64)> {
-        let t1 = lines::bragg(e1, r.d_a)?;
-        let t2 = lines::bragg(e2, r.d_a)?;
-        let radius = (x1 - x2).abs() * pixel_mm / (2.0 * (cot(t1) - cot(t2)).abs());
-        let dist = radius / t1.sin();
-        Some((
-            Calibration {
-                reflection: r.name.clone(),
-                d_spacing_a: r.d_a,
-                radius_mm: radius,
-                e_ref_ev: e1,
-                x_ref: x1,
-                sign,
-                method: format!("Kα1/Kα2 doublet fit, θ={:.2}°", t1.to_degrees()),
-            },
-            dist,
-        ))
-    };
-    if let Some(r) = reflection {
-        return solve(r).ok_or_else(|| anyhow!("reflection {} cannot reach {e1} eV", r.name));
+    let t1 = lines::bragg(e1, r.d_a)?;
+    let t2 = lines::bragg(e2, r.d_a)?;
+    let radius = (x1 - x2).abs() * pixel_mm / (2.0 * (cot(t1) - cot(t2)).abs());
+    let dist = radius / t1.sin();
+    Some((
+        Calibration {
+            reflection: r.name.clone(),
+            d_spacing_a: r.d_a,
+            radius_mm: radius,
+            e_ref_ev: e1,
+            x_ref: x1,
+            sign,
+            method: format!("Kα1/Kα2 doublet fit, θ={:.2}°", t1.to_degrees()),
+        },
+        dist,
+    ))
+}
+
+/// Shape sanity check of a Kα doublet fit: Kα1:Kα2 area ratio ≈ 2 and resolved peaks.
+fn doublet_ok(pf: &PeakFit) -> Result<(), String> {
+    let p = &pf.fit.peaks;
+    let (x1, x2) = (pf.assigned[0].2, pf.assigned[1].2);
+    let (k1, k2) = if (p[0].center - x1).abs() < (p[1].center - x1).abs() { (&p[0], &p[1]) } else { (&p[1], &p[0]) };
+    let ratio = (k1.amp * k1.fwhm) / (k2.amp * k2.fwhm).max(1e-9);
+    let sep = (x1 - x2).abs();
+    if !(1.3..=3.2).contains(&ratio) {
+        return Err(format!("Kα1/Kα2 area ratio {ratio:.2} (expected ~2)"));
     }
-    candidates(e1)
-        .iter()
-        .filter_map(|(r, _)| solve(r))
-        .min_by(|a, b| (a.1 - nominal_distance).abs().total_cmp(&(b.1 - nominal_distance).abs()))
-        .ok_or_else(|| anyhow!("no analyser reflection fits"))
+    if k1.fwhm > 0.8 * sep || k2.fwhm > 0.8 * sep {
+        return Err(format!("doublet not resolved (FWHM {:.1}/{:.1} px vs separation {sep:.1} px)", k1.fwhm, k2.fwhm));
+    }
+    Ok(())
 }
 
 /// Calibrate from a single line given an effective distance and target Bragg angle.
@@ -172,7 +201,7 @@ fn calibrate_single(
         x_ref: x,
         sign,
         method: format!(
-            "single-line ({}) offset; dispersion from distance {:.1} mm, θ={:.2}°",
+            "single-line ({}) offset; dispersion from Kα-derived distance {:.1} mm, θ={:.2}°",
             pf.assigned[0].0,
             distance,
             th.to_degrees()
@@ -184,73 +213,166 @@ pub struct RoiCalibOutcome {
     pub name: String,
     pub fit: Option<PeakFit>,
     pub calibration: Option<Calibration>,
-    pub distance_mm: Option<f64>,
     pub message: String,
+    /// ROI judged unusable (disabled in the config)
+    pub rejected: bool,
 }
 
 pub struct CalibOptions {
     pub ka_reflection: Option<Reflection>,
     pub kb_reflection: Option<Reflection>,
+    /// Do not disable ROIs that fail quality checks
+    pub keep_all: bool,
 }
 
-/// Calibrate all enabled ROIs, updating `cfg` in place.
+fn median(mut v: Vec<f64>) -> Option<f64> {
+    v.sort_by(|a, b| a.total_cmp(b));
+    v.get(v.len() / 2).cloned()
+}
+
+/// Calibrate all enabled ROIs, updating `cfg` in place. `spectra` must correspond to
+/// the enabled ROIs in order. ROIs failing quality checks are disabled (with a note)
+/// unless `opts.keep_all`.
 pub fn calibrate(cfg: &mut Config, spectra: &[RoiSpectrum], opts: &CalibOptions) -> Vec<RoiCalibOutcome> {
     let px = cfg.detector.pixel_size_mm;
-    let mut outcomes: Vec<RoiCalibOutcome> = Vec::new();
-    let mut ka_dist = Vec::new();
-    let mut ka_theta = Vec::new();
-    let mut signs = Vec::new();
-    // Pass 1: Kα doublets.
-    for (roi, sp) in cfg.rois.iter_mut().filter(|r| r.enabled).zip(spectra) {
-        let mut oc = RoiCalibOutcome { name: roi.name.clone(), fit: None, calibration: None, distance_mm: None, message: String::new() };
-        match fit_roi_peaks(sp, roi) {
-            Ok(pf) => {
-                if roi.emission == Emission::Ka {
-                    match calibrate_doublet(&pf, opts.ka_reflection.as_ref(), cfg.geometry.distance_mm, px) {
-                        Ok((c, d)) => {
-                            ka_dist.push(d);
-                            ka_theta.push(lines::bragg(c.e_ref_ev, c.d_spacing_a).unwrap());
-                            signs.push(c.sign);
-                            oc.message = format!(
-                                "{}: R={:.1} mm, sample→crystal {:.1} mm, Kα1 at x={:.2}, Kα2 at x={:.2}",
-                                c.reflection, c.radius_mm, d, pf.assigned[0].2, pf.assigned[1].2
-                            );
-                            oc.distance_mm = Some(d);
-                            oc.calibration = Some(c.clone());
-                            roi.calibration = Some(c);
+    let idx: Vec<usize> = (0..cfg.rois.len()).filter(|&i| cfg.rois[i].enabled).collect();
+    // Pass 1: peak fits.
+    let mut outcomes: Vec<RoiCalibOutcome> = idx
+        .iter()
+        .zip(spectra)
+        .map(|(&i, sp)| {
+            let roi = &cfg.rois[i];
+            let mut oc = RoiCalibOutcome { name: roi.name.clone(), fit: None, calibration: None, message: String::new(), rejected: false };
+            match fit_roi_peaks(sp, roi) {
+                Ok(pf) => {
+                    if roi.emission == Emission::Ka {
+                        if let Err(e) = doublet_ok(&pf) {
+                            oc.message = e;
+                            oc.rejected = true;
                         }
-                        Err(e) => oc.message = format!("calibration failed: {e}"),
                     }
+                    oc.fit = Some(pf);
                 }
-                oc.fit = Some(pf);
+                Err(e) => {
+                    oc.message = format!("peak fit failed: {e}");
+                    oc.rejected = true;
+                }
             }
-            Err(e) => oc.message = format!("peak fit failed: {e}"),
+            oc
+        })
+        .collect();
+
+    // Pass 2: common Kα reflection = the one whose implied distances best match nominal.
+    let good_ka: Vec<usize> = (0..idx.len())
+        .filter(|&k| cfg.rois[idx[k]].emission == Emission::Ka && !outcomes[k].rejected)
+        .collect();
+    let ka_e = good_ka.first().map(|&k| outcomes[k].fit.as_ref().unwrap().assigned[0].1);
+    let ka_refl = opts.ka_reflection.clone().or_else(|| {
+        let e = ka_e?;
+        candidates(e)
+            .into_iter()
+            .filter_map(|(r, _)| {
+                let cost: Option<f64> = good_ka
+                    .iter()
+                    .map(|&k| calibrate_doublet(outcomes[k].fit.as_ref().unwrap(), &r, px).map(|(_, d)| (d - cfg.geometry.distance_mm).abs()))
+                    .sum();
+                cost.map(|c| (r, c))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(r, _)| r)
+    });
+    let mut dists = Vec::new();
+    let mut thetas = Vec::new();
+    let mut signs = Vec::new();
+    if let Some(r) = &ka_refl {
+        for &k in &good_ka {
+            let pf = outcomes[k].fit.as_ref().unwrap();
+            if let Some((c, d)) = calibrate_doublet(pf, r, px) {
+                dists.push(d);
+                thetas.push(lines::bragg(c.e_ref_ev, c.d_spacing_a).unwrap());
+                signs.push(c.sign);
+                let disp = c.dispersion_ev_per_px(c.x_ref, px);
+                outcomes[k].message = format!(
+                    "{}: R={:.1} mm (sample→crystal {:.1} mm), Kα1 x={:.2}, Kα2 x={:.2}, {:.3} eV/px, Kα1 FWHM {:.1} eV",
+                    c.reflection, c.radius_mm, d, pf.assigned[0].2, pf.assigned[1].2, disp, pf.measured_fwhm * disp
+                );
+                outcomes[k].calibration = Some(c);
+            }
         }
-        outcomes.push(oc);
     }
-    let median = |v: &mut Vec<f64>| {
-        v.sort_by(|a, b| a.total_cmp(b));
-        v.get(v.len() / 2).cloned()
-    };
-    let dist = median(&mut ka_dist).unwrap_or(cfg.geometry.distance_mm);
-    let theta = median(&mut ka_theta).unwrap_or(75f64.to_radians());
+    // Distance outliers among Kα crystals (>15% from the median) are rejected.
+    if let Some(md) = median(dists.clone()) {
+        for &k in &good_ka {
+            if let Some(c) = &outcomes[k].calibration {
+                let d = c.radius_mm / lines::bragg(c.e_ref_ev, c.d_spacing_a).unwrap().sin();
+                if (d - md).abs() > 0.15 * md {
+                    outcomes[k].message = format!("distance {d:.1} mm inconsistent with median {md:.1} mm");
+                    outcomes[k].rejected = true;
+                }
+            }
+        }
+    }
+    let dist = median(dists).unwrap_or(cfg.geometry.distance_mm);
+    let theta = median(thetas).unwrap_or(75f64.to_radians());
     if !signs.is_empty() {
         cfg.geometry.energy_increases_with_x = signs.iter().sum::<f64>() >= 0.0;
     }
     let sign = if cfg.geometry.energy_increases_with_x { 1.0 } else { -1.0 };
-    // Pass 2: Kβ single lines.
-    for (roi, oc) in cfg.rois.iter_mut().filter(|r| r.enabled).zip(outcomes.iter_mut()) {
-        if roi.emission != Emission::Kb {
+
+    // Pass 3: Kβ single lines.
+    for (k, &i) in idx.iter().enumerate() {
+        if cfg.rois[i].emission != Emission::Kb || outcomes[k].rejected {
             continue;
         }
-        let Some(pf) = &oc.fit else { continue };
+        let pf = outcomes[k].fit.as_ref().unwrap();
         match calibrate_single(pf, opts.kb_reflection.as_ref(), dist, theta, sign) {
             Ok(c) => {
-                oc.message = format!("{}: R={:.1} mm, {} at x={:.2}", c.reflection, c.radius_mm, pf.assigned[0].0, pf.assigned[0].2);
-                oc.calibration = Some(c.clone());
-                roi.calibration = Some(c);
+                let disp = c.dispersion_ev_per_px(c.x_ref, px);
+                outcomes[k].message = format!(
+                    "{}: R={:.1} mm, {} x={:.2}, {:.3} eV/px, FWHM {:.1} eV",
+                    c.reflection, c.radius_mm, pf.assigned[0].0, pf.assigned[0].2, disp, pf.measured_fwhm * disp
+                );
+                outcomes[k].calibration = Some(c);
             }
-            Err(e) => oc.message = format!("calibration failed: {e}"),
+            Err(e) => {
+                outcomes[k].message = format!("calibration failed: {e}");
+                outcomes[k].rejected = true;
+            }
+        }
+    }
+    // Resolution check per emission: fitted FWHM in eV must be ≤ 2× the best ROI's.
+    for em in [Emission::Ka, Emission::Kb] {
+        let fw: Vec<(usize, f64)> = (0..idx.len())
+            .filter(|&k| cfg.rois[idx[k]].emission == em && !outcomes[k].rejected)
+            .filter_map(|k| {
+                let c = outcomes[k].calibration.as_ref()?;
+                let pf = outcomes[k].fit.as_ref()?;
+                Some((k, pf.measured_fwhm * c.dispersion_ev_per_px(c.x_ref, px)))
+            })
+            .collect();
+        let best = fw.iter().map(|f| f.1).fold(f64::INFINITY, f64::min);
+        for (k, f) in fw {
+            if f > 2.0 * best {
+                outcomes[k].message = format!("poor resolution: FWHM {f:.1} eV vs best {best:.1} eV");
+                outcomes[k].rejected = true;
+            }
+        }
+    }
+    // Write back.
+    for (k, &i) in idx.iter().enumerate() {
+        let roi = &mut cfg.rois[i];
+        let oc = &mut outcomes[k];
+        if oc.rejected {
+            roi.calibration = None;
+            oc.calibration = None;
+            roi.note = Some(oc.message.clone());
+            if !opts.keep_all {
+                roi.enabled = false;
+                oc.message = format!("DISABLED: {}", oc.message);
+            }
+        } else {
+            roi.calibration = oc.calibration.clone();
+            roi.note = None;
         }
     }
     outcomes

@@ -168,3 +168,46 @@ pub fn accumulate(run: &Run, threshold_kev: f32, max_frames: Option<usize>) -> R
         frame_total,
     })
 }
+
+/// Energy histograms of *isolated* single-pixel events (pixel above `threshold_kev`
+/// with all 8 neighbours below it) inside each rectangle `(y, x)`. Isolated events
+/// collect the full photon charge, so their histogram peaks at the true photon energy.
+/// Bins are `[e_min + i·bin, e_min + (i+1)·bin)`.
+pub fn isolated_event_histograms(
+    run: &Run,
+    rects: &[([usize; 2], [usize; 2])],
+    threshold_kev: f32,
+    e_min: f32,
+    e_max: f32,
+    bin: f32,
+    max_frames: Option<usize>,
+) -> Result<Vec<Vec<u64>>> {
+    let nb = ((e_max - e_min) / bin).ceil() as usize;
+    let mut hists = vec![vec![0u64; nb]; rects.len()];
+    let n = max_frames.map_or(run.n_frames, |m| m.min(run.n_frames));
+    let (ny, nx) = (run.ny, run.nx);
+    let mut start = 0;
+    while start < n {
+        let end = (start + 25).min(n);
+        let block = run.read_frames(start, end)?;
+        for f in block.axis_iter(Axis(0)) {
+            for (h, (ys, xs)) in hists.iter_mut().zip(rects) {
+                for y in ys[0].max(1)..ys[1].min(ny - 1) {
+                    for x in xs[0].max(1)..xs[1].min(nx - 1) {
+                        let v = f[[y, x]];
+                        if v <= threshold_kev || v < e_min || v >= e_max || !run.mask[[y, x]] {
+                            continue;
+                        }
+                        let isolated = (y - 1..=y + 1)
+                            .all(|yy| (x - 1..=x + 1).all(|xx| (yy == y && xx == x) || f[[yy, xx]] < threshold_kev));
+                        if isolated {
+                            h[((v - e_min) / bin) as usize] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        start = end;
+    }
+    Ok(hists)
+}

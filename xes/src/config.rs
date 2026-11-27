@@ -68,6 +68,9 @@ pub struct Roi {
     /// Set to false to keep the ROI in the file but skip it.
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Why the ROI was disabled / any remark from calibration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibration: Option<Calibration>,
 }
@@ -123,6 +126,13 @@ impl Calibration {
     }
 }
 
+impl Calibration {
+    /// |dE/dx| (eV per physical pixel) at position x.
+    pub fn dispersion_ev_per_px(&self, x: f64, pixel_mm: f64) -> f64 {
+        (self.energy_of_x(x + 0.5, pixel_mm) - self.energy_of_x(x - 0.5, pixel_mm)).abs()
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let s = std::fs::read_to_string(path)
@@ -152,6 +162,7 @@ mod tests {
             sign: 1.0,
             method: String::new(),
         };
+        assert!(c.dispersion_ev_per_px(370.0, 0.075) > 0.0);
         let x = c.x_of_energy(6390.84, 0.075);
         assert!(x < 370.0);
         let e = c.energy_of_x(x, 0.075);

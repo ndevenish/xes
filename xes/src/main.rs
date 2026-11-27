@@ -74,6 +74,9 @@ enum Cmd {
         /// Force the analyser reflection for Kβ ROIs, e.g. "Ge(620)"
         #[arg(long)]
         kb_reflection: Option<String>,
+        /// Keep ROIs that fail quality checks enabled (uncalibrated)
+        #[arg(long)]
+        keep_all: bool,
         #[arg(long, default_value = "out")]
         out: PathBuf,
     },
@@ -187,8 +190,12 @@ fn main() -> Result<()> {
             let (run, acc) = accumulate_run(run, &cli, cfg.detector.threshold_kev)?;
             let params = roi::FindParams { min_run: *min_run, n_sigma: *n_sigma, ..Default::default() };
             let bands = roi::find_bands(&acc, &params);
-            let found = roi::bands_to_rois(&acc, &bands, element, &params);
-            println!("{:<14} {:>10} {:>10} {:>12} {:>9}  background", "name", "y", "x", "mean E(keV)", "emission");
+            let rects: Vec<_> = bands.iter().map(|b| roi::core_rect(b, 40)).collect();
+            let (e_min, e_max, bin) = (2.0f32, 20.0f32, 0.05f32);
+            let hists = io::isolated_event_histograms(&run, &rects, cfg.detector.threshold_kev, e_min, e_max, bin, cli.max_frames)?;
+            let energies = hists.iter().map(|h| roi::histogram_mode(h, e_min as f64, bin as f64)).collect();
+            let found = roi::bands_to_rois(&acc, &bands, energies, element, &params);
+            println!("{:<14} {:>10} {:>10} {:>12} {:>9}  background", "name", "y", "x", "photon keV", "emission");
             for (r, e) in &found {
                 println!(
                     "{:<14} {:>10} {:>10} {:>12} {:>9}  {:?}",
@@ -207,14 +214,14 @@ fn main() -> Result<()> {
             plot::detector_image(&acc, &cfg.rois, &format!("run {} — detected ROIs", run.label), &png)?;
             println!("wrote {} ({} ROIs) and {}", output.display(), cfg.rois.len(), png.display());
         }
-        Cmd::Calibrate { run, config, ka_reflection, kb_reflection, out } => {
+        Cmd::Calibrate { run, config, ka_reflection, kb_reflection, keep_all, out } => {
             let mut cfg = Config::load(config)?;
             let parse = |s: &Option<String>| -> Result<Option<lines::Reflection>> {
                 s.as_deref()
                     .map(|s| lines::parse_reflection(s).with_context(|| format!("bad reflection '{s}' (use e.g. Ge(440))")))
                     .transpose()
             };
-            let opts = calib::CalibOptions { ka_reflection: parse(ka_reflection)?, kb_reflection: parse(kb_reflection)? };
+            let opts = calib::CalibOptions { ka_reflection: parse(ka_reflection)?, kb_reflection: parse(kb_reflection)?, keep_all: *keep_all };
             let (run, acc) = accumulate_run(run, &cli, cfg.detector.threshold_kev)?;
             let spectra = enabled_spectra(&acc, &cfg)?;
             let outcomes = calib::calibrate(&mut cfg, &spectra, &opts);
