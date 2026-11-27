@@ -2,9 +2,10 @@
 //!
 //! In von Hamos geometry a displacement of the emitting volume (e.g. a sample jet at a
 //! slightly different position from the calibration foil) moves every crystal image
-//! along the non-dispersive direction (y). The energy axis (x) is unaffected to first
-//! order, so we only ever search for a common y offset: shifting in x would also
-//! remove genuine chemical shifts.
+//! along the non-dispersive direction (y): a common offset, refined per crystal.
+//! It also moves the images along x by a different amount for each crystal; that is
+//! handled by [`xalign`], which registers crystals relative to each other only, so
+//! that genuine chemical shifts (common to all crystals) survive.
 
 use crate::config::{Config, Roi};
 use crate::io::Accumulated;
@@ -106,4 +107,105 @@ pub fn refine_per_roi(acc: &Accumulated, cfg: &mut Config, window: isize, n_sigm
         }
     }
     out
+}
+
+/// Inter-crystal registration along the dispersion direction (x).
+///
+/// A source displaced from the calibration position also moves each crystal's image
+/// along x, by a different amount for each crystal of the array. The crystals then
+/// disagree on the energy scale and the merged spectrum is blurred. Registering the
+/// crystals *to each other* removes this, while a genuine chemical shift (common to
+/// all crystals) is kept: the absolute scale follows the group's reference crystal.
+pub mod xalign {
+    use crate::config::Config;
+    use crate::lines;
+    use crate::spectrum::{self, RoiSpectrum};
+
+    /// Grid step (eV) for the cross-correlation.
+    const STEP: f64 = 0.05;
+
+    pub struct Offset {
+        /// Index into `cfg.rois`
+        pub roi: usize,
+        /// Index of the group's reference ROI in `cfg.rois`
+        pub reference: usize,
+        /// Energy offset of this ROI's spectrum relative to the reference (eV):
+        /// roi(E) ≈ ref(E − de)
+        pub de: f64,
+        /// False if the correlation maximum was at the edge of the search range
+        pub ok: bool,
+    }
+
+    /// Line-window signal of a spectrum on the common grid.
+    fn grid(sp: &RoiSpectrum, e0: f64, n: usize) -> Vec<f64> {
+        spectrum::rebin(sp, e0, STEP, n).0
+    }
+
+    /// Cross-correlation offsets (eV) of every calibrated enabled ROI against its
+    /// group's reference: the merged ROI with the most signal in the line window.
+    /// `spectra` correspond to the enabled ROIs of `cfg`, in order.
+    pub fn measure(cfg: &Config, spectra: &[RoiSpectrum], max_ev: f64) -> Vec<Offset> {
+        let enabled: Vec<usize> = (0..cfg.rois.len()).filter(|&i| cfg.rois[i].enabled).collect();
+        let mut groups: Vec<((String, lines::Emission), Vec<usize>)> = Vec::new();
+        for (k, &i) in enabled.iter().enumerate() {
+            let r = &cfg.rois[i];
+            if r.calibration.is_none() || spectra[k].energy.is_none() {
+                continue;
+            }
+            let key = (r.element.clone(), r.emission);
+            match groups.iter_mut().find(|g| g.0 == key) {
+                Some(g) => g.1.push(k),
+                None => groups.push((key, vec![k])),
+            }
+        }
+        let mut out = Vec::new();
+        for ((el, em), ks) in groups {
+            let Some((lo, hi)) = lines::energy_window(&el, em) else { continue };
+            let n = ((hi - lo) / STEP).ceil() as usize;
+            let grids: Vec<Vec<f64>> = ks.iter().map(|&k| grid(&spectra[k], lo, n)).collect();
+            let total = |g: &Vec<f64>| g.iter().map(|v| v.max(0.0)).sum::<f64>();
+            let Some(r) = (0..ks.len())
+                .filter(|&j| cfg.rois[enabled[ks[j]]].merge)
+                .max_by(|&a, &b| total(&grids[a]).total_cmp(&total(&grids[b])))
+            else {
+                continue;
+            };
+            let reference = &grids[r];
+            let lag = (max_ev / STEP).round() as isize;
+            for (j, &k) in ks.iter().enumerate() {
+                let g = &grids[j];
+                let cc: Vec<f64> = (-lag..=lag)
+                    .map(|l| {
+                        (0..n as isize)
+                            .filter_map(|i| {
+                                let q = i + l;
+                                (q >= 0 && (q as usize) < n).then(|| reference[i as usize] * g[q as usize])
+                            })
+                            .sum()
+                    })
+                    .collect();
+                let m = (0..cc.len()).max_by(|&a, &b| cc[a].total_cmp(&cc[b])).unwrap();
+                let ok = m > 0 && m + 1 < cc.len();
+                let mut d = m as f64 - lag as f64;
+                if ok {
+                    let (a, c, b) = (cc[m - 1], cc[m], cc[m + 1]);
+                    let den = a - 2.0 * c + b;
+                    if den.abs() > 0.0 {
+                        d += 0.5 * (a - b) / den;
+                    }
+                }
+                out.push(Offset { roi: enabled[k], reference: enabled[ks[r]], de: d * STEP, ok });
+            }
+        }
+        out
+    }
+
+    /// Move ROI `i`'s calibration so that its spectrum shifts by −`de` eV.
+    pub fn apply(cfg: &mut Config, i: usize, de: f64) {
+        let px = cfg.detector.pixel_size_mm;
+        if let Some(c) = cfg.rois[i].calibration.as_mut() {
+            // New x_ref is where the old calibration put energy e_ref + de.
+            c.x_ref = c.x_of_energy(c.e_ref_ev + de, px);
+        }
+    }
 }

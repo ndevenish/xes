@@ -353,6 +353,7 @@ pub fn bands_to_rois(
                 row_shifts: None,
                 merge: true,
                 fwhm_ev: None,
+                xcorr_ev: None,
                 calibration: None,
             };
             (roi, e)

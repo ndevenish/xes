@@ -79,6 +79,11 @@ pub struct Roi {
     /// Measured resolution (FWHM of the main line, eV) from calibration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fwhm_ev: Option<f64>,
+    /// Energy offset (eV) of this crystal's spectrum against the others of the same
+    /// line, measured by cross-correlation on the calibration run. Only differences
+    /// between crystals matter; `process` registers crystals to reproduce them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xcorr_ev: Option<f64>,
     /// Why the ROI was disabled / any remark from calibration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,

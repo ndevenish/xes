@@ -219,7 +219,7 @@ pub struct EnergySpectrum {
 
 /// Rebin a calibrated ROI spectrum onto a grid by splitting each pixel's content
 /// proportionally over the energy bins it overlaps (flux conserving).
-fn rebin(sp: &RoiSpectrum, e0: f64, step: f64, nbins: usize) -> (Vec<f64>, Vec<f64>, Vec<bool>) {
+pub fn rebin(sp: &RoiSpectrum, e0: f64, step: f64, nbins: usize) -> (Vec<f64>, Vec<f64>, Vec<bool>) {
     let mut out = vec![0.0; nbins];
     let mut var = vec![0.0; nbins];
     let mut hit = vec![false; nbins];

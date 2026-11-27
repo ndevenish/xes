@@ -105,6 +105,12 @@ enum Cmd {
         /// Search range (rows) for --y-offset auto
         #[arg(long, default_value_t = 80)]
         y_search: isize,
+        /// Do not register crystals against each other along the energy axis
+        #[arg(long)]
+        no_x_align: bool,
+        /// Largest inter-crystal energy correction searched (eV)
+        #[arg(long, default_value_t = 8.0)]
+        x_align_max: f64,
     },
 }
 
@@ -273,12 +279,18 @@ fn main() -> Result<()> {
                     println!("{:<14} x range {x0}-{x1} covers {:.1}–{:.1} eV", roi.name, e0.min(e1), e0.max(e1));
                 }
             }
-            cfg.save(config)?;
             std::fs::create_dir_all(out)?;
             let png = out.join(format!("calibration_{}.png", run.label));
             plot::calibration_diagnostics(&spectra, &outcomes, &png)?;
             // Also show the now-calibrated spectra of the calibration run.
             let spectra = enabled_spectra(&acc, &cfg)?;
+            // Record the crystals' relative offsets on this run: `process` reproduces
+            // them, so line-shape differences between crystals don't bias registration.
+            for o in register::xalign::measure(&cfg, &spectra, 8.0) {
+                cfg.rois[o.roi].xcorr_ev = Some((o.de * 1000.0).round() / 1000.0);
+                println!("{:<14} cross-correlation offset {:+.3} eV vs {}", cfg.rois[o.roi].name, o.de, cfg.rois[o.reference].name);
+            }
+            cfg.save(config)?;
             let enabled: Vec<&Roi> = cfg.rois.iter().filter(|r| r.enabled).collect();
             let pairs: Vec<(&Roi, &spectrum::RoiSpectrum)> = enabled.iter().cloned().zip(spectra.iter()).collect();
             let merged = spectrum::merge(&pairs, cfg.merge_step_ev);
@@ -286,7 +298,8 @@ fn main() -> Result<()> {
             plot::spectra_plot(&merged, &pairs, &format!("Calibration run {}", run.label), &png2, &cfg)?;
             println!("updated {}; diagnostics in {} and {}", config.display(), png.display(), png2.display());
         }
-        Cmd::Process { runs, config, out, combine, y_offset, y_search } => {
+        Cmd::Process { runs, config, out, combine, y_offset, y_search, no_x_align, x_align_max } => {
+            let x_align = (!*no_x_align).then_some(*x_align_max);
             let fixed_dy: Option<isize> = match y_offset.as_str() {
                 "auto" => None,
                 v => Some(v.parse().with_context(|| format!("bad --y-offset {v}"))?),
@@ -320,7 +333,7 @@ fn main() -> Result<()> {
                         }
                     }
                 } else {
-                    write_outputs(&acc, &cfg, out, &run.label, fixed_dy, *y_search)?;
+                    write_outputs(&acc, &cfg, out, &run.label, fixed_dy, *y_search, x_align)?;
                 }
             }
             if let Some(t) = total {
@@ -329,8 +342,47 @@ fn main() -> Result<()> {
                     [a, .., b] => format!("{a}-{b}_{}runs", labels.len()),
                     [] => unreachable!(),
                 };
-                write_outputs(&t, &cfg, out, &label, fixed_dy, *y_search)?;
+                write_outputs(&t, &cfg, out, &label, fixed_dy, *y_search, x_align)?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// Register crystals of the same line to each other along the energy axis (see
+/// `register::xalign`), reproducing the offsets recorded on the calibration run.
+fn register_x(
+    acc: &io::Accumulated,
+    cfg: &mut Config,
+    spectra: &mut Vec<spectrum::RoiSpectrum>,
+    max_ev: f64,
+    label: &str,
+) -> Result<()> {
+    let mut total = vec![0.0; cfg.rois.len()];
+    let mut reference = vec![None; cfg.rois.len()];
+    // Two passes: the second measures (and removes) what the first left over.
+    for _ in 0..2 {
+        for o in register::xalign::measure(cfg, spectra, max_ev) {
+            let expected = cfg.rois[o.roi].xcorr_ev.unwrap_or(0.0) - cfg.rois[o.reference].xcorr_ev.unwrap_or(0.0);
+            let de = o.de - expected;
+            if o.roi == o.reference || !o.ok {
+                if !o.ok {
+                    eprintln!("warning: run {label}: {} x registration hit the ±{max_ev} eV limit; not applied", cfg.rois[o.roi].name);
+                }
+                continue;
+            }
+            register::xalign::apply(cfg, o.roi, de);
+            total[o.roi] += de;
+            reference[o.roi] = Some(o.reference);
+        }
+        *spectra = enabled_spectra(acc, cfg)?;
+    }
+    if cfg.rois.iter().any(|r| r.enabled && r.calibration.is_some() && r.xcorr_ev.is_none()) {
+        eprintln!("warning: config has no calibration-run cross-correlation offsets (re-run calibrate); assuming 0");
+    }
+    for (i, r) in reference.iter().enumerate() {
+        if let Some(r) = r {
+            println!("  {}: energy registered to {} by {:+.2} eV", cfg.rois[i].name, cfg.rois[*r].name, -total[i]);
         }
     }
     Ok(())
@@ -343,6 +395,7 @@ fn write_outputs(
     label: &str,
     fixed_dy: Option<isize>,
     y_search: isize,
+    x_align: Option<f64>,
 ) -> Result<()> {
     let dy = match fixed_dy {
         Some(d) => d,
@@ -364,8 +417,11 @@ fn write_outputs(
             println!("  {name}: refined y offset {:+} rows (signal ×{gain:.2})", dy + d);
         }
     }
+    let mut spectra = enabled_spectra(acc, &shifted_cfg)?;
+    if let Some(max_ev) = x_align {
+        register_x(acc, &mut shifted_cfg, &mut spectra, max_ev, label)?;
+    }
     let cfg = &shifted_cfg;
-    let spectra = enabled_spectra(acc, cfg)?;
     let enabled: Vec<&Roi> = cfg.rois.iter().filter(|r| r.enabled).collect();
     for sp in &spectra {
         write_roi_csv(&out.join(format!("run_{label}_{}.csv", sp.name)), sp)?;
