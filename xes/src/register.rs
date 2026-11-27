@@ -134,15 +134,29 @@ pub mod xalign {
         pub de: f64,
         /// False if the correlation maximum was at the edge of the search range
         pub ok: bool,
+        /// Significance (signal / σ) of this ROI's main-line signal
+        pub snr: f64,
+        /// Significance of the reference's main-line signal
+        pub ref_snr: f64,
     }
 
-    /// Line-window signal of a spectrum on the common grid.
-    fn grid(sp: &RoiSpectrum, e0: f64, n: usize) -> Vec<f64> {
-        spectrum::rebin(sp, e0, STEP, n).0
+    /// Energy range of the main line(s) used for the significance estimate.
+    fn core(el: &str, em: lines::Emission) -> Option<(f64, f64)> {
+        let l = lines::lines(el, em)?;
+        Some(match em {
+            lines::Emission::Ka => (l[1].energy_ev - 5.0, l[0].energy_ev + 5.0),
+            lines::Emission::Kb => (l[0].energy_ev - 8.0, l[0].energy_ev + 8.0),
+        })
+    }
+
+    /// Signal and variance of a spectrum on the common grid.
+    fn grid(sp: &RoiSpectrum, e0: f64, n: usize) -> (Vec<f64>, Vec<f64>) {
+        let (s, v, _) = spectrum::rebin(sp, e0, STEP, n);
+        (s, v)
     }
 
     /// Cross-correlation offsets (eV) of every calibrated enabled ROI against its
-    /// group's reference: the merged ROI with the most signal in the line window.
+    /// group's reference: the merged ROI whose main-line signal is most significant.
     /// `spectra` correspond to the enabled ROIs of `cfg`, in order.
     pub fn measure(cfg: &Config, spectra: &[RoiSpectrum], max_ev: f64) -> Vec<Offset> {
         let enabled: Vec<usize> = (0..cfg.rois.len()).filter(|&i| cfg.rois[i].enabled).collect();
@@ -162,18 +176,27 @@ pub mod xalign {
         for ((el, em), ks) in groups {
             let Some((lo, hi)) = lines::energy_window(&el, em) else { continue };
             let n = ((hi - lo) / STEP).ceil() as usize;
-            let grids: Vec<Vec<f64>> = ks.iter().map(|&k| grid(&spectra[k], lo, n)).collect();
-            let total = |g: &Vec<f64>| g.iter().map(|v| v.max(0.0)).sum::<f64>();
+            let gv: Vec<(Vec<f64>, Vec<f64>)> = ks.iter().map(|&k| grid(&spectra[k], lo, n)).collect();
+            let (c0, c1) = core(&el, em).unwrap_or((lo, hi));
+            let (b0, b1) = (((c0 - lo) / STEP).max(0.0) as usize, (((c1 - lo) / STEP) as usize).min(n));
+            let snr: Vec<f64> = gv
+                .iter()
+                .map(|(s, v)| {
+                    let var: f64 = v[b0..b1].iter().sum();
+                    if var > 0.0 { s[b0..b1].iter().sum::<f64>() / var.sqrt() } else { 0.0 }
+                })
+                .collect();
+            let grids: Vec<&Vec<f64>> = gv.iter().map(|g| &g.0).collect();
             let Some(r) = (0..ks.len())
                 .filter(|&j| cfg.rois[enabled[ks[j]]].merge)
-                .max_by(|&a, &b| total(&grids[a]).total_cmp(&total(&grids[b])))
+                .max_by(|&a, &b| snr[a].total_cmp(&snr[b]))
             else {
                 continue;
             };
-            let reference = &grids[r];
+            let reference = grids[r];
             let lag = (max_ev / STEP).round() as isize;
             for (j, &k) in ks.iter().enumerate() {
-                let g = &grids[j];
+                let g = grids[j];
                 let cc: Vec<f64> = (-lag..=lag)
                     .map(|l| {
                         (0..n as isize)
@@ -194,7 +217,7 @@ pub mod xalign {
                         d += 0.5 * (a - b) / den;
                     }
                 }
-                out.push(Offset { roi: enabled[k], reference: enabled[ks[r]], de: d * STEP, ok });
+                out.push(Offset { roi: enabled[k], reference: enabled[ks[r]], de: d * STEP, ok, snr: snr[j], ref_snr: snr[r] });
             }
         }
         out

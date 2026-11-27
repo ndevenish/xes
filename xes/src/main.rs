@@ -111,6 +111,10 @@ enum Cmd {
         /// Largest inter-crystal energy correction searched (eV)
         #[arg(long, default_value_t = 8.0)]
         x_align_max: f64,
+        /// Minimum main-line significance (signal/σ) of a crystal and of its reference
+        /// for the crystal to be registered
+        #[arg(long, default_value_t = 15.0)]
+        x_align_min_snr: f64,
     },
 }
 
@@ -298,8 +302,8 @@ fn main() -> Result<()> {
             plot::spectra_plot(&merged, &pairs, &format!("Calibration run {}", run.label), &png2, &cfg)?;
             println!("updated {}; diagnostics in {} and {}", config.display(), png.display(), png2.display());
         }
-        Cmd::Process { runs, config, out, combine, y_offset, y_search, no_x_align, x_align_max } => {
-            let x_align = (!*no_x_align).then_some(*x_align_max);
+        Cmd::Process { runs, config, out, combine, y_offset, y_search, no_x_align, x_align_max, x_align_min_snr } => {
+            let x_align = (!*no_x_align).then_some((*x_align_max, *x_align_min_snr));
             let fixed_dy: Option<isize> = match y_offset.as_str() {
                 "auto" => None,
                 v => Some(v.parse().with_context(|| format!("bad --y-offset {v}"))?),
@@ -356,19 +360,31 @@ fn register_x(
     cfg: &mut Config,
     spectra: &mut Vec<spectrum::RoiSpectrum>,
     max_ev: f64,
-    label: &str,
+    min_snr: f64,
 ) -> Result<()> {
     let mut total = vec![0.0; cfg.rois.len()];
     let mut reference = vec![None; cfg.rois.len()];
+    let mut skipped = vec![None; cfg.rois.len()];
     // Two passes: the second measures (and removes) what the first left over.
-    for _ in 0..2 {
+    for pass in 0..2 {
         for o in register::xalign::measure(cfg, spectra, max_ev) {
             let expected = cfg.rois[o.roi].xcorr_ev.unwrap_or(0.0) - cfg.rois[o.reference].xcorr_ev.unwrap_or(0.0);
             let de = o.de - expected;
-            if o.roi == o.reference || !o.ok {
-                if !o.ok {
-                    eprintln!("warning: run {label}: {} x registration hit the ±{max_ev} eV limit; not applied", cfg.rois[o.roi].name);
-                }
+            if o.roi == o.reference {
+                continue;
+            }
+            if o.snr < min_snr || o.ref_snr < min_snr {
+                skipped[o.roi] = Some(format!(
+                    "signal too weak to register (S/σ {:.1}, reference {} {:.1}; need {min_snr})",
+                    o.snr, cfg.rois[o.reference].name, o.ref_snr
+                ));
+                continue;
+            }
+            if !o.ok || (pass == 0 && de.abs() > max_ev) {
+                skipped[o.roi] = Some(format!("correlation maximum at the ±{max_ev} eV search limit"));
+                continue;
+            }
+            if skipped[o.roi].is_some() {
                 continue;
             }
             register::xalign::apply(cfg, o.roi, de);
@@ -380,9 +396,11 @@ fn register_x(
     if cfg.rois.iter().any(|r| r.enabled && r.calibration.is_some() && r.xcorr_ev.is_none()) {
         eprintln!("warning: config has no calibration-run cross-correlation offsets (re-run calibrate); assuming 0");
     }
-    for (i, r) in reference.iter().enumerate() {
-        if let Some(r) = r {
-            println!("  {}: energy registered to {} by {:+.2} eV", cfg.rois[i].name, cfg.rois[*r].name, -total[i]);
+    for i in 0..cfg.rois.len() {
+        if let Some(why) = &skipped[i] {
+            println!("  {}: not registered: {why}", cfg.rois[i].name);
+        } else if let Some(r) = reference[i] {
+            println!("  {}: energy registered to {} by {:+.2} eV", cfg.rois[i].name, cfg.rois[r].name, -total[i]);
         }
     }
     Ok(())
@@ -395,7 +413,7 @@ fn write_outputs(
     label: &str,
     fixed_dy: Option<isize>,
     y_search: isize,
-    x_align: Option<f64>,
+    x_align: Option<(f64, f64)>,
 ) -> Result<()> {
     let dy = match fixed_dy {
         Some(d) => d,
@@ -418,8 +436,8 @@ fn write_outputs(
         }
     }
     let mut spectra = enabled_spectra(acc, &shifted_cfg)?;
-    if let Some(max_ev) = x_align {
-        register_x(acc, &mut shifted_cfg, &mut spectra, max_ev, label)?;
+    if let Some((max_ev, min_snr)) = x_align {
+        register_x(acc, &mut shifted_cfg, &mut spectra, max_ev, min_snr)?;
     }
     let cfg = &shifted_cfg;
     let enabled: Vec<&Roi> = cfg.rois.iter().filter(|r| r.enabled).collect();

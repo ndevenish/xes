@@ -67,9 +67,16 @@ to an `.h5` file.
      shears by about 1 px/row. Each row is cross-correlated against the ROI sum and the
      shifts are stored as `row_shifts`. This improved y61 Kα1 from 4.0 to 3.4 eV FWHM.
      Turn it off with `--no-align`.
-   * **Kα crystals.** The Kα1/Kα2 doublet is fitted with two pseudo-Voigts
-     (Levenberg–Marquardt). The two known energies fix both the offset and the
-     dispersion. One analyser reflection is chosen for all Kα crystals: the one whose
+   * **Line shape.** The Fe lines are asymmetric: Kα1/Kα2 have low-energy satellites,
+     Kβ1,3 has the Kβ′ tail, and the crystal images add asymmetry of their own. Lines are
+     therefore fitted with *split* pseudo-Voigts (Levenberg–Marquardt), which have separate
+     half-widths below and above the maximum. The tabulated energies are assigned to the
+     **maxima of the fitted profile**. A symmetric fit put its centre on the tail side,
+     which left measured peaks reading 0.3–0.5 eV high. In the run 156 fits, χ²ᵣ dropped
+     from 98→10 (y61), 568→90 (y218) and 10→0.7 (y111). `--symmetric-peaks` restores
+     the old model.
+   * **Kα crystals.** The Kα1/Kα2 doublet is fitted with two such peaks. The two known
+     energies fix both the offset and the dispersion. One analyser reflection is chosen for all Kα crystals: the one whose
      implied sample→crystal distance (R/sin θ) best matches `geometry.distance_mm`
      (500 mm). For run 156 that is **Si(333)**, θ = 67.85°, distance ≈ 520 mm,
      0.174 eV/pixel.
@@ -86,6 +93,10 @@ to an `.h5` file.
        with `--keep-all`.
      * ROIs with FWHM more than 1.5× the best are kept but get `merge = false`, so
        they don't blur the merged spectrum.
+   * **Inter-crystal offsets.** Each crystal's spectrum is cross-correlated against
+     the strongest crystal of the same line, and the offset is stored as `xcorr_ev`. The
+     offsets are not zero, because crystals with different line shapes correlate slightly
+     off their maxima. `process` uses them as the target when it registers crystals (below).
    * After calibration each ROI's x range is widened to the full line window
      (Kα2 − 30 … Kα1 + 30 eV; Kβ1,3 − 70 … Kβ2,5 + 20 eV, clipped to the detector).
    * Outputs: `out/calibration_<run>.png` (per-ROI fits against pixel) and
@@ -101,11 +112,29 @@ crystal image along **y**, the non-dispersive direction: in runs 157/200 the ima
 (default ±80 rows) that maximises the background-subtracted ROI signal, and applies it
 before extraction. Use `--y-offset N` to fix it, or `--y-offset 0` to disable it.
 
-x is never registered automatically, because that would also remove real chemical
-shifts. A source displaced *along* the spectrometer axis does shift x, so absolute sample
-energies are only as good as the assumption that the jet and the foil sit at the same
-point along that axis. If that matters, measure the foil at the sample position, or keep
-a known line in the sample as an internal reference.
+### Sample position: inter-crystal energy registration
+
+A displaced source also moves each crystal's image along **x**, and by a *different*
+amount for each crystal. Without correction, the crystals disagree on the energy scale
+(by about 1 eV for Kα and up to 1.8 eV for Kβ in runs 157–180) and the merged spectrum
+is blurred. `process` therefore registers the crystals of each line **to each other**.
+Each crystal is cross-correlated (0.05 eV grid, ±8 eV) against the reference crystal of
+that line: the merged crystal whose main-line signal is most significant. Its calibration
+is then shifted in x until it reproduces the `xcorr_ev` offsets measured on the
+calibration run. The foil run therefore reprocesses with zero shift.
+
+* Only *relative* shifts are removed. A chemical shift common to all crystals is kept,
+  and the absolute scale follows the reference crystal.
+* A crystal is registered only if both it and the reference have a main-line
+  significance S/σ ≥ 15 (`--x-align-min-snr`). Otherwise it is left as calibrated and
+  the reason is printed. In practice Kα is registered in single runs, but Kβ is
+  registered only in combined runs.
+* `--no-x-align` turns it off. `--x-align-max` sets the search range.
+
+The absolute energy of the reference crystal is still only as good as the assumption that
+the jet and the foil sit at the same point along the spectrometer axis. If that matters,
+measure the foil at the sample position, or keep a known line in the sample as an
+internal reference.
 
 ## Outputs of `process`
 
@@ -143,6 +172,7 @@ enabled = true
 merge = true
 row_shifts = [...]              # one per row, from calibrate
 fwhm_ev = 3.36                  # measured resolution
+xcorr_ev = -0.035               # offset vs the line's strongest crystal on the calibration run
 note = "..."                    # reason if disabled / not merged
 [roi.calibration]               # x(E) = x_ref + sign·(2R/p)(cot θ(E) − cot θ(E_ref))
 reflection = "Si(333)"
