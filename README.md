@@ -1,0 +1,167 @@
+# xes — XES spectra from the JUNGFRAU behind the von Hamos analyser array
+
+`xes/` is a Rust tool that turns JUNGFRAU runs (`raw_data_jf/NNNNNNN/*.h5`) into
+energy-calibrated, background-subtracted Kα / Kβ emission spectra, handling several
+analyser crystals imaged at different places on the detector.
+
+## Build
+
+```sh
+cd xes
+cargo build --release          # binary: xes/target/release/xes
+```
+
+`.cargo/config.toml` points the build at the HDF5 2.x shipped with the beamtime DIALS
+install and embeds its library path, so the binary runs without `LD_LIBRARY_PATH`.
+
+## Quick start
+
+```sh
+X=../xes/target/release/xes
+# 1. calibration run (reference foil, e.g. Fe foil run 156)
+$X find-rois 156 -o xes.toml --element Fe        # detect crystal images → config
+$X calibrate 156 -c xes.toml                     # fit lines, store energy calibration
+# 2. data
+$X process 157 158 160-170 -c xes.toml -o spectra          # one spectrum set per run
+$X process 157-200 --combine -c xes.toml -o spectra        # sum runs first
+```
+
+Every command takes `--max-frames N` (only use the first N frames) and `--data-dir`
+(default `/pal/data/dls/ue_261126_SFX/raw_data_jf`). A run can also be given as a path
+to an `.h5` file.
+
+## What the data look like
+
+* One 0.5M module, 512 × 1024 pixels at 75 µm. `data` is already pedestal- and
+  gain-corrected **in keV**. Masked pixels are −200000.
+* Dispersion runs along **x (fast)**. Each analyser crystal makes its own band at its own
+  y (and x offset, since the crystals are not perfectly aligned).
+* In run 156 (Fe foil) there are 3 Kα crystals (doublets near y = 61, 218, 419) and
+  4 Kβ crystals (y = 96, 111, 152, 186). Energy increases with x.
+* Peak pixels pile up many photons per frame, so photons are **not** counted
+  individually. Deposited energy above a noise threshold (1.5 keV) is summed and
+  divided by the line energy.
+* Chip-edge pixels are double width (1024 columns span 1030 pitches). Spectra are built
+  on the physical pixel grid, with large pixels split in two, so the energy axis has
+  no kinks.
+
+## Calibration procedure (repeat whenever the crystals move)
+
+1. **Take a reference-foil run** of the same element as your sample (a few hundred
+   frames is plenty: 500 frames of run 156 gives over 10⁷ photons).
+2. **`xes find-rois <run> -o xes.toml --element <El> [--distance 500]`**
+   * Sums the run (noise threshold 1.5 keV) and applies a y high-pass filter (running
+     median over 41 rows). This suppresses the uniform background and the broad
+     out-of-focus vertical streaks.
+   * Finds rows that contain long (≥ 40 px) horizontal runs of significant signal and
+     groups them into bands. Each band's x extent is grown from its brightest column,
+     and background bands are placed above and below it, avoiding other crystals.
+   * Labels each band Kα or Kβ from the energy histogram of *isolated single-pixel
+     events* in its core (full charge collection, so the detector resolves 6.4 vs
+     7.06 keV).
+   * Writes `xes.toml` and `out/rois_<run>.png` (log image with ROIs and background
+     bands). **Look at the PNG.** The TOML is meant to be edited: change ranges, set
+     `enabled = false`, or add ROIs by hand.
+3. **`xes calibrate <run> -c xes.toml`**
+   * **Row alignment.** Crystal images are tilted or segmented: run 156 crystal y61
+     shears by about 1 px/row. Each row is cross-correlated against the ROI sum and the
+     shifts are stored as `row_shifts`. This improved y61 Kα1 from 4.0 to 3.4 eV FWHM.
+     Turn it off with `--no-align`.
+   * **Kα crystals.** The Kα1/Kα2 doublet is fitted with two pseudo-Voigts
+     (Levenberg–Marquardt). The two known energies fix both the offset and the
+     dispersion. One analyser reflection is chosen for all Kα crystals: the one whose
+     implied sample→crystal distance (R/sin θ) best matches `geometry.distance_mm`
+     (500 mm). For run 156 that is **Si(333)**, θ = 67.85°, distance ≈ 520 mm,
+     0.174 eV/pixel.
+   * **Kβ crystals.** Only Kβ1,3 is sharp, so it fixes the offset. The dispersion uses
+     the Kα-derived distance, with the reflection whose Kβ Bragg angle is closest to
+     the Kα angle (a von Hamos array works near a single angle). For Fe that is
+     **Ge(531)**, θ = 66.7°, 0.20 eV/pixel. Override with `--kb-reflection "Si(531)"`
+     etc. if you know the real crystals; `--ka-reflection` works the same way.
+   * **Quality gates.**
+     * Kα: doublet area ratio within 1.3–3.2 and resolved; implied distance within 15%
+       of the median.
+     * Any line: FWHM at most 2× the best crystal of that line.
+     * Failing ROIs are set `enabled = false`, with the reason in `note`. Keep them
+       with `--keep-all`.
+     * ROIs with FWHM more than 1.5× the best are kept but get `merge = false`, so
+       they don't blur the merged spectrum.
+   * After calibration each ROI's x range is widened to the full line window
+     (Kα2 − 30 … Kα1 + 30 eV; Kβ1,3 − 70 … Kβ2,5 + 20 eV, clipped to the detector).
+   * Outputs: `out/calibration_<run>.png` (per-ROI fits against pixel) and
+     `out/calibration_<run>_spectra.png` (calibrated foil spectra against the
+     reference lines). The calibration is written back into `xes.toml`.
+4. Use that `xes.toml` for every run until the next movement and calibration run.
+
+### Sample position: automatic y registration
+
+The emitting volume of a sample (jet) need not sit where the foil did. That moves every
+crystal image along **y**, the non-dispersive direction: in runs 157/200 the images are
+26–28 rows lower than in foil run 156. `process` therefore searches a common y offset
+(default ±80 rows) that maximises the background-subtracted ROI signal, and applies it
+before extraction. Use `--y-offset N` to fix it, or `--y-offset 0` to disable it.
+
+x is never registered automatically, because that would also remove real chemical
+shifts. A source displaced *along* the spectrometer axis does shift x, so absolute sample
+energies are only as good as the assumption that the jet and the foil sit at the same
+point along that axis. If that matters, measure the foil at the sample position, or keep
+a known line in the sample as an internal reference.
+
+## Outputs of `process`
+
+For each run (or each `--combine` group), in `-o DIR`:
+
+| file | content |
+|---|---|
+| `run_<label>.png` | Annotated spectra, one panel per line (Kα, Kβ). The merged sum is in black; individual crystals are scaled and coloured. Red dashed lines mark the reference lines, labelled with energy (eV) and wavelength (Å). The bottom axis is energy, the top axis wavelength. |
+| `run_<label>_image.png` | Detector sum with the (y-registered) ROIs drawn on it |
+| `run_<label>_<El><Ka/Kb>.csv` | Merged spectrum: `energy_ev, wavelength_a, signal_photons, error, n_rois` (0.25 eV bins, flux-conserving rebinning) |
+| `run_<label>_<roi>.csv` | Per-crystal spectrum on physical pixels: `x_physical, energy_ev, wavelength_a, signal_photons, error, background_photons` |
+
+`signal_photons` = (Σ deposited keV above threshold) / (line energy in keV), minus the
+background from the side bands (per column, scaled to the ROI height).
+
+## Config reference (`xes.toml`)
+
+```toml
+merge_step_ev = 0.25            # bin width of merged spectra
+[detector]
+pixel_size_mm = 0.075
+threshold_kev = 1.5             # per-pixel noise cut
+[geometry]
+distance_mm = 500.0             # nominal sample → crystal distance
+energy_increases_with_x = true  # set by calibrate
+
+[[roi]]
+name = "FeKa_y61"
+element = "Fe"                  # Mn Fe Co Ni Cu Zn known
+emission = "Ka"                 # or "Kb"
+y = [52, 70]                    # rows [start, end)
+x = [139, 556]                  # columns [start, end)
+background = [[42, 50], [72, 80]]
+enabled = true
+merge = true
+row_shifts = [...]              # one per row, from calibrate
+fwhm_ev = 3.36                  # measured resolution
+note = "..."                    # reason if disabled / not merged
+[roi.calibration]               # x(E) = x_ref + sign·(2R/p)(cot θ(E) − cot θ(E_ref))
+reflection = "Si(333)"
+d_spacing_a = 1.0452
+radius_mm = 480.9
+e_ref_ev = 6403.84
+x_ref = 390.32                  # physical pixel of E_ref
+sign = 1.0
+```
+
+## Known limitations / ideas
+
+* Kβ dispersion depends on the assumed Kβ reflection (cos θ enters directly). Ge(531)
+  vs Si(531) changes the Kβ eV/pixel by about 35%, but not the Kβ1,3 position. If the
+  real analysers are known, pass `--kb-reflection`. The Kβ2,5 / valence-to-core region
+  falls off the detector for the current alignment.
+* A single y offset is applied to all crystals; per-crystal offsets differ by about
+  ±2 rows. ROIs are tall enough for that, but a per-ROI refinement could be added.
+* The broad vertical (out-of-focus) components of the Kα crystals are not used as
+  signal. They are cancelled by the adjacent background bands.
+* Multi-module (`_c0`, `_c1` …) runs are not yet supported. Only one module is present
+  in this beamtime's data.

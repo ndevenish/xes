@@ -154,7 +154,7 @@ impl Config {
     pub fn save(&self, path: &Path) -> Result<()> {
         let header = "# XES analysis configuration (xes). ROI ranges are [start, end) pixel indices,\n\
                       # y = slow/row, x = fast/column (dispersion direction).\n\n";
-        std::fs::write(path, format!("{header}{}", toml::to_string_pretty(self)?))
+        std::fs::write(path, format!("{header}{}", toml::to_string(self)?))
             .with_context(|| format!("writing {}", path.display()))
     }
 }

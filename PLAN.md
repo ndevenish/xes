@@ -88,9 +88,21 @@ Source and detector lie on the cylinder axis. A ray of energy `E` reflects at Br
 ## Steps
 
 1. [x] Explore data, identify geometry and lines.
-2. [ ] Rust skeleton, HDF5 reading of a run, summed image (`sum`).
-3. [ ] ROI finder (`find-rois`) + config format.
-4. [ ] Spectrum extraction + background subtraction.
-5. [ ] Calibration fit (`calibrate`).
-6. [ ] `process` with merged spectra, CSV + annotated plots.
-7. [ ] Run on 156; sanity checks; document usage in README.
+2. [x] Rust skeleton, HDF5 reading of a run, summed image (`sum`).
+3. [x] ROI finder (`find-rois`) + config format.
+4. [x] Spectrum extraction + background subtraction.
+5. [x] Calibration fit (`calibrate`).
+6. [x] `process` with merged spectra, CSV + annotated plots.
+7. [x] Run on 156; sanity checks; document usage in README.
+
+## Findings during implementation
+
+* Calibration chose Si(333) for Fe Kα (θ=67.85°, implied distance ≈520 mm vs nominal
+  500 mm) and Ge(531) for Kβ (nearest Bragg angle). Kα1 FWHM 3.4–4.1 eV, Kβ1,3 4.1 eV.
+* Crystal images are sheared/segmented → per-row alignment (`row_shifts`).
+* Crystal FeKb_y186 is intrinsically broad (6.9 eV): kept but excluded from merging.
+  FeKa_y419 and FeKb_y96 are unusable (unresolved/smeared) and get disabled.
+* Crystals moved between run 150 and 156 (run 150 pattern differs entirely).
+* Sample runs after 156 have all images ~27 rows lower (source position differs) →
+  automatic y registration in `process`.
+* See README.md for usage.
