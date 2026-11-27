@@ -46,6 +46,15 @@ to an `.h5` file.
   on the physical pixel grid, with large pixels split in two, so the energy axis has
   no kinks.
 
+![Von Hamos layout: source, crystals and detector on one cylinder axis](https://github.com/ndevenish/xes/blob/readme_images/images/setup.svg?raw=true)
+
+![Higher energy reflects at a smaller angle and lands further along x](https://github.com/ndevenish/xes/blob/readme_images/images/dispersion.svg?raw=true)
+
+![Each crystal lights its own band of rows; energy runs along x](https://github.com/ndevenish/xes/blob/readme_images/images/detector_rois.svg?raw=true)
+
+The diagrams above come from the "XES von Hamos geometry and energy mapping" note. They
+are redrawn with the run 156 ROIs and calibration from `xes156.toml`.
+
 ## Calibration procedure (repeat whenever the crystals move)
 
 1. **Take a reference-foil run** of the same element as your sample (a few hundred
@@ -63,11 +72,19 @@ to an `.h5` file.
    * Writes `xes.toml` and `out/rois_<run>.png` (log image with ROIs and background
      bands). **Look at the PNG.** The TOML is meant to be edited: change ranges, set
      `enabled = false`, or add ROIs by hand.
+
+     ![find-rois on run 156: detected ROIs with background bands](https://github.com/ndevenish/xes/blob/readme_images/images/rois_0000156.png?raw=true)
 3. **`xes calibrate <run> -c xes.toml`**
    * **Row alignment.** Crystal images are tilted or segmented: run 156 crystal y61
      shears by about 1 px/row. Each row is cross-correlated against the ROI sum and the
      shifts are stored as `row_shifts`. This improved y61 Kα1 from 4.0 to 3.4 eV FWHM.
      Turn it off with `--no-align`.
+
+     ![Per-row alignment of two run 156 ROIs](https://github.com/ndevenish/xes/blob/readme_images/images/row_alignment_0000156.png?raw=true)
+
+     Top: each ROI row as recorded (normalised per row), where the lines are sheared.
+     Middle: the rows after `row_shifts`. Bottom: the summed spectrum without (grey)
+     and with (red) the alignment.
    * **Line shape.** The Fe lines are asymmetric: Kα1/Kα2 have low-energy satellites,
      Kβ1,3 has the Kβ′ tail, and the crystal images add asymmetry of their own. Lines are
      therefore fitted with *split* pseudo-Voigts (Levenberg–Marquardt), which have separate
@@ -103,6 +120,17 @@ to an `.h5` file.
    * Outputs: `out/calibration_<run>.png` (per-ROI fits against pixel) and
      `out/calibration_<run>_spectra.png` (calibrated foil spectra against the
      reference lines). The calibration is written back into `xes.toml`.
+
+
+     ![calibrate on run 156: per-ROI line fits against physical pixel](https://github.com/ndevenish/xes/blob/readme_images/images/calibration_0000156.png?raw=true)
+
+     `calibration_<run>.png`: each ROI's row-aligned spectrum (black), its background
+     (grey) and the fitted profile (red), with the reference lines at their fitted
+     positions. FeKb_y186 is fitted but excluded from the merge for its width.
+
+     ![Calibrated run 156 foil spectra against the reference lines](https://github.com/ndevenish/xes/blob/readme_images/images/calibration_0000156_spectra.png?raw=true)
+
+     ![Energy and wavelength against physical pixel for each calibrated crystal](https://github.com/ndevenish/xes/blob/readme_images/images/energy_map.svg?raw=true)
 4. Use that `xes.toml` for every run until the next movement and calibration run.
 
 ### Sample position: automatic y registration
@@ -112,6 +140,11 @@ crystal image along **y**, the non-dispersive direction: in runs 157/200 the ima
 26–28 rows lower than in foil run 156. `process` therefore searches a common y offset
 (default ±80 rows) that maximises the background-subtracted ROI signal, and applies it
 before extraction. Use `--y-offset N` to fix it, or `--y-offset 0` to disable it.
+
+![Runs 157-180 combined, with the ROIs at the found y offset](https://github.com/ndevenish/xes/blob/readme_images/images/process_0000157-0000180_image.png?raw=true)
+
+Runs 157–180 combined: the ROIs drawn at the common y offset of −27 rows. The Kβ ROIs
+are then refined individually by a few rows (see "Known limitations / ideas").
 
 ### Sample position: inter-crystal energy registration
 
@@ -140,6 +173,9 @@ internal reference.
 ## Outputs of `process`
 
 For each run (or each `--combine` group), in `-o DIR`:
+
+![Merged Kα and Kβ spectra of runs 157-180](https://github.com/ndevenish/xes/blob/readme_images/images/process_0000157-0000180_spectra.png?raw=true)
+
 
 | file | content |
 |---|---|
