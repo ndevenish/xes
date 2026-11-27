@@ -24,6 +24,7 @@ $X calibrate 156 -c xes.toml                     # fit lines, store energy calib
 # 2. data
 $X process 157 158 160-170 -c xes.toml -o spectra          # one spectrum set per run
 $X process 157-200 --combine -c xes.toml -o spectra        # sum runs first
+$X process spectra/run_*_sum.h5 --combine -c xes.toml -o combined   # same, from saved sums
 ```
 
 Every command takes `--max-frames N` (only use the first N frames) and `--data-dir`
@@ -149,6 +150,23 @@ For each run (or each `--combine` group), in `-o DIR`:
 
 `signal_photons` = (Σ deposited keV above threshold) / (line energy in keV), minus the
 background from the side bands (per column, scaled to the ROI height).
+
+### Saved per-run sums
+
+A per-run `process` (without `--combine`) also writes `run_<label>_sum.h5`: the run's
+thresholded detector sum as it was accumulated, before any y or energy registration.
+It holds `energy` (f64), `hits` (u32), `mask` (u8, 1 = good) and the per-frame totals
+`frame_total`, plus the attributes `xes_sum`, `label`, `source` (the raw file),
+`threshold_kev`, `n_frames`, `run_frames` and `max_frames` (only when one was given).
+It is about 3 MB with gzip.
+
+`process` accepts these files wherever it accepts a run, so `--combine` can add saved
+sums, or a mix of sums and raw runs, without reading the raw frames again. The result
+is identical to combining the raw runs, because each sum already has its masked pixels
+zeroed and the sums are added the same way. The y offset and the energy registration are
+still found on the combined total. A sum is refused if its `threshold_kev` differs from
+the config's, or if it does not hold the frames that `--max-frames` asks for. A run that
+is given twice in one `--combine` is also refused.
 
 ## Config reference (`xes.toml`)
 

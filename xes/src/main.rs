@@ -95,7 +95,9 @@ enum Cmd {
         config: PathBuf,
         #[arg(short, long, default_value = "out")]
         out: PathBuf,
-        /// Sum all given runs into a single spectrum set instead of one per run
+        /// Sum all given runs into a single spectrum set instead of one per run.
+        /// Runs may also be given as run_<label>_sum.h5 files written by a per-run
+        /// `process`, which are added without re-reading the raw frames
         #[arg(long)]
         combine: bool,
         /// Vertical (non-dispersive) offset of the crystal images relative to the
@@ -142,6 +144,58 @@ fn accumulate_run(spec: &str, cli: &Cli, threshold: f32) -> Result<(io::Run, io:
     eprintln!("{}: {} frames of {}×{} from {}", run.label, run.n_frames, run.ny, run.nx, path.display());
     let acc = io::accumulate(&run, threshold, cli.max_frames)?;
     Ok((run, acc))
+}
+
+/// Where a `process` input came from.
+enum Source {
+    /// Accumulated now from raw frames; carries what [`io::save_sum`] records.
+    Raw(io::SumInfo),
+    /// Loaded from a saved per-run sum.
+    Sum(io::SumInfo),
+}
+
+/// Load a `process` input: a run number / raw .h5 (accumulated now) or a sum file
+/// written by an earlier per-run `process`.
+fn load_input(spec: &str, cli: &Cli, threshold: f32) -> Result<(String, io::Accumulated, Source)> {
+    let path = io::resolve_run(spec, &cli.data_dir)?;
+    if io::is_sum_file(&path) {
+        let (info, acc) = io::load_sum(&path)?;
+        let (ny, nx) = acc.energy.dim();
+        eprintln!("{}: {} frames of {}×{} from {}", info.label, info.run_frames, ny, nx, path.display());
+        return Ok((info.label.clone(), acc, Source::Sum(info)));
+    }
+    let run = io::Run::open(&path)?;
+    eprintln!("{}: {} frames of {}×{} from {}", run.label, run.n_frames, run.ny, run.nx, path.display());
+    let acc = io::accumulate(&run, threshold, cli.max_frames)?;
+    let info = io::SumInfo {
+        label: run.label.clone(),
+        source: path.canonicalize().unwrap_or(path).display().to_string(),
+        threshold_kev: threshold,
+        max_frames: cli.max_frames,
+        run_frames: run.n_frames,
+    };
+    Ok((run.label, acc, Source::Raw(info)))
+}
+
+/// Refuse a saved sum that was not made the way a raw run would be accumulated now.
+fn check_sum(info: &io::SumInfo, acc: &io::Accumulated, cli: &Cli, threshold: f32) -> Result<()> {
+    if (info.threshold_kev - threshold).abs() > 1e-6 {
+        bail!(
+            "sum for run {} was made with threshold {} keV, but the config has {threshold} keV",
+            info.label, info.threshold_kev
+        );
+    }
+    let want = cli.max_frames.map_or(info.run_frames, |m| m.min(info.run_frames));
+    if acc.n_frames != want {
+        bail!(
+            "sum for run {} holds {} of its {} frames, but {want} are wanted (--max-frames {})",
+            info.label,
+            acc.n_frames,
+            info.run_frames,
+            cli.max_frames.map_or("not given".into(), |m| m.to_string())
+        );
+    }
+    Ok(())
 }
 
 fn write_npy(path: &Path, acc: &io::Accumulated) -> Result<()> {
@@ -317,14 +371,20 @@ fn main() -> Result<()> {
             let mut total: Option<io::Accumulated> = None;
             let mut labels = Vec::new();
             for spec in &runs {
-                let (run, acc) = match accumulate_run(spec, &cli, cfg.detector.threshold_kev) {
+                let (label, acc, source) = match load_input(spec, &cli, cfg.detector.threshold_kev) {
                     Ok(x) => x,
                     Err(e) => {
                         eprintln!("skipping {spec}: {e:#}");
                         continue;
                     }
                 };
-                labels.push(run.label.clone());
+                if let Source::Sum(info) = &source {
+                    check_sum(info, &acc, &cli, cfg.detector.threshold_kev)?;
+                }
+                if *combine && labels.contains(&label) {
+                    bail!("run {label} given twice (as a raw run and/or a sum file)");
+                }
+                labels.push(label.clone());
                 if *combine {
                     match &mut total {
                         None => total = Some(acc),
@@ -337,7 +397,11 @@ fn main() -> Result<()> {
                         }
                     }
                 } else {
-                    write_outputs(&acc, &cfg, out, &run.label, fixed_dy, *y_search, x_align)?;
+                    if let Source::Raw(info) = &source {
+                        let sum = out.join(format!("run_{label}_sum.h5"));
+                        io::save_sum(&sum, &acc, info)?;
+                    }
+                    write_outputs(&acc, &cfg, out, &label, fixed_dy, *y_search, x_align)?;
                 }
             }
             if let Some(t) = total {

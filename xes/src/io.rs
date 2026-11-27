@@ -209,3 +209,97 @@ pub fn isolated_event_histograms(
     }
     Ok(hists)
 }
+
+/// Root attribute that marks a file as a saved per-run sum (`run_<label>_sum.h5`).
+const SUM_MARKER: &str = "xes_sum";
+
+/// Provenance of a saved per-run sum, checked before sums are combined.
+pub struct SumInfo {
+    pub label: String,
+    /// Raw .h5 file the sum was made from
+    pub source: String,
+    pub threshold_kev: f32,
+    /// --max-frames in force when the sum was made
+    pub max_frames: Option<usize>,
+    /// Frames in the source run (the sum holds `min(max_frames, run_frames)` of them)
+    pub run_frames: usize,
+}
+
+/// Is `path` an HDF5 file written by [`save_sum`]?
+pub fn is_sum_file(path: &Path) -> bool {
+    hdf5::File::open(path)
+        .and_then(|f| f.attr_names())
+        .is_ok_and(|names| names.iter().any(|n| n == SUM_MARKER))
+}
+
+fn str_attr(loc: &hdf5::Location, name: &str, value: &str) -> Result<()> {
+    let v: hdf5::types::VarLenUnicode = value.parse().map_err(|e| anyhow!("{e:?}"))?;
+    loc.new_attr::<hdf5::types::VarLenUnicode>().shape(()).create(name)?.write_scalar(&v)?;
+    Ok(())
+}
+
+fn scalar_attr<T: hdf5::H5Type>(loc: &hdf5::Location, name: &str, value: T) -> Result<()> {
+    loc.new_attr::<T>().shape(()).create(name)?.write_scalar(&value)?;
+    Ok(())
+}
+
+/// Write a run's accumulated image (before any registration) so `process --combine`
+/// can add it later without re-reading the raw frames.
+pub fn save_sum(path: &Path, acc: &Accumulated, info: &SumInfo) -> Result<()> {
+    let tmp = path.with_extension("h5.part");
+    {
+        let f = hdf5::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        let (ny, nx) = acc.energy.dim();
+        let chunk = (64.min(ny), nx);
+        let deflate = hdf5::filters::deflate_available();
+        macro_rules! ds {
+            ($name:expr, $data:expr) => {{
+                let mut b = f.new_dataset_builder().chunk(chunk);
+                if deflate {
+                    b = b.deflate(4);
+                }
+                b.with_data($data).create($name)?;
+            }};
+        }
+        ds!("energy", &acc.energy);
+        ds!("hits", &acc.hits);
+        ds!("mask", &acc.mask.mapv(u8::from));
+        f.new_dataset_builder().with_data(&ndarray::Array1::from(acc.frame_total.clone())).create("frame_total")?;
+        scalar_attr(&f, SUM_MARKER, 1u8)?;
+        str_attr(&f, "label", &info.label)?;
+        str_attr(&f, "source", &info.source)?;
+        scalar_attr(&f, "threshold_kev", info.threshold_kev)?;
+        scalar_attr(&f, "n_frames", acc.n_frames as u64)?;
+        scalar_attr(&f, "run_frames", info.run_frames as u64)?;
+        if let Some(m) = info.max_frames {
+            scalar_attr(&f, "max_frames", m as u64)?;
+        }
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
+    Ok(())
+}
+
+/// Read a sum written by [`save_sum`].
+pub fn load_sum(path: &Path) -> Result<(SumInfo, Accumulated)> {
+    let f = hdf5::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let s = |n: &str| -> Result<String> {
+        Ok(f.attr(n)?.read_scalar::<hdf5::types::VarLenUnicode>()?.as_str().to_string())
+    };
+    let u = |n: &str| -> Result<usize> { Ok(f.attr(n)?.read_scalar::<u64>()? as usize) };
+    let info = SumInfo {
+        label: s("label")?,
+        source: s("source")?,
+        threshold_kev: f.attr("threshold_kev")?.read_scalar()?,
+        max_frames: f.attr_names()?.iter().any(|n| n == "max_frames").then(|| u("max_frames")).transpose()?,
+        run_frames: u("run_frames")?,
+    };
+    let energy = f.dataset("energy")?.read_2d::<f64>()?;
+    let hits = f.dataset("hits")?.read_2d::<u32>()?;
+    let mask = f.dataset("mask")?.read_2d::<u8>()?.mapv(|m| m != 0);
+    let frame_total = f.dataset("frame_total")?.read_raw::<f64>()?;
+    let n_frames = u("n_frames")?;
+    if hits.dim() != energy.dim() || mask.dim() != energy.dim() || frame_total.len() != n_frames {
+        bail!("{}: inconsistent sum file", path.display());
+    }
+    Ok((info, Accumulated { energy, hits, mask, n_frames, frame_total }))
+}
