@@ -7,6 +7,7 @@ mod geometry;
 mod io;
 mod lines;
 mod plot;
+mod register;
 mod roi;
 mod spectrum;
 
@@ -94,6 +95,13 @@ enum Cmd {
         /// Sum all given runs into a single spectrum set instead of one per run
         #[arg(long)]
         combine: bool,
+        /// Vertical (non-dispersive) offset of the crystal images relative to the
+        /// calibration run: "auto" (search ±--y-search rows) or a number of rows
+        #[arg(long, default_value = "auto")]
+        y_offset: String,
+        /// Search range (rows) for --y-offset auto
+        #[arg(long, default_value_t = 80)]
+        y_search: isize,
     },
 }
 
@@ -275,7 +283,11 @@ fn main() -> Result<()> {
             plot::spectra_plot(&merged, &pairs, &format!("Calibration run {}", run.label), &png2, &cfg)?;
             println!("updated {}; diagnostics in {} and {}", config.display(), png.display(), png2.display());
         }
-        Cmd::Process { runs, config, out, combine } => {
+        Cmd::Process { runs, config, out, combine, y_offset, y_search } => {
+            let fixed_dy: Option<isize> = match y_offset.as_str() {
+                "auto" => None,
+                v => Some(v.parse().with_context(|| format!("bad --y-offset {v}"))?),
+            };
             let cfg = Config::load(config)?;
             if cfg.rois.iter().filter(|r| r.enabled).any(|r| r.calibration.is_none()) {
                 eprintln!("warning: some ROIs are uncalibrated; they will be written per-pixel only");
@@ -305,7 +317,7 @@ fn main() -> Result<()> {
                         }
                     }
                 } else {
-                    write_outputs(&acc, &cfg, out, &run.label)?;
+                    write_outputs(&acc, &cfg, out, &run.label, fixed_dy, *y_search)?;
                 }
             }
             if let Some(t) = total {
@@ -314,14 +326,37 @@ fn main() -> Result<()> {
                     [a, .., b] => format!("{a}-{b}_{}runs", labels.len()),
                     [] => unreachable!(),
                 };
-                write_outputs(&t, &cfg, out, &label)?;
+                write_outputs(&t, &cfg, out, &label, fixed_dy, *y_search)?;
             }
         }
     }
     Ok(())
 }
 
-fn write_outputs(acc: &io::Accumulated, cfg: &Config, out: &Path, label: &str) -> Result<()> {
+fn write_outputs(
+    acc: &io::Accumulated,
+    cfg: &Config,
+    out: &Path,
+    label: &str,
+    fixed_dy: Option<isize>,
+    y_search: isize,
+) -> Result<()> {
+    let dy = match fixed_dy {
+        Some(d) => d,
+        None => {
+            let r = register::find_y_offset(acc, cfg, y_search);
+            println!(
+                "run {label}: y offset {:+} rows (ROI signal {:.0} photons; {:.0} at offset 0)",
+                r.dy, r.signal, r.signal_at_zero
+            );
+            if r.dy.abs() == y_search {
+                eprintln!("warning: run {label}: y offset at the edge of the search range; crystals may have moved — recalibrate?");
+            }
+            r.dy
+        }
+    };
+    let shifted_cfg = register::apply(cfg, dy, acc.energy.nrows());
+    let cfg = &shifted_cfg;
     let spectra = enabled_spectra(acc, cfg)?;
     let enabled: Vec<&Roi> = cfg.rois.iter().filter(|r| r.enabled).collect();
     for sp in &spectra {
@@ -338,7 +373,9 @@ fn write_outputs(acc: &io::Accumulated, cfg: &Config, out: &Path, label: &str) -
     }
     let png = out.join(format!("run_{label}.png"));
     if !merged.is_empty() {
-        plot::spectra_plot(&merged, &pairs, &format!("run {label} ({} frames)", acc.n_frames), &png, cfg)?;
+        plot::spectra_plot(&merged, &pairs, &format!("run {label} ({} frames, y offset {dy:+})", acc.n_frames), &png, cfg)?;
+        let img = out.join(format!("run_{label}_image.png"));
+        plot::detector_image(acc, &cfg.rois, &format!("run {label} — ROIs at y offset {dy:+}"), &img)?;
     }
     println!("run {label}: {} ROI spectra, {} merged → {}", spectra.len(), merged.len(), png.display());
     Ok(())
